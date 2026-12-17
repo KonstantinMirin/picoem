@@ -876,6 +876,27 @@ impl CortexM33 {
             self.exclusive_address = None;
             return 2;
         }
+        // Armv8-M load-acquire / store-release (DDI0553, LDA, LDAB, LDAH, STL, STLB, STLH, T1):
+        // `1110 1000 110L Rn | Rt 1111 1 0 sz 1111`, sz = 00 byte, 01 halfword, 10 word. Without
+        // this case they fall through to LDRD/STRD with Rt2 = PC. One core in program order needs
+        // no further ordering, so they are plain accesses.
+        if hw0 & 0xFFE0 == 0xE8C0 && hw1 & 0x0F0F == 0x0F0F && (hw1 >> 6) & 0x3 == 0b10 {
+            let size = (hw1 >> 4) & 0x3;
+            let load = (hw0 >> 4) & 1 != 0;
+            let rn = (hw0 & 0xF) as usize;
+            let rt = ((hw1 >> 12) & 0xF) as usize;
+            let addr = self.regs.r[rn];
+            match (load, size) {
+                (true, 0) => self.regs.r[rt] = self.bus_read8(addr, bus) as u32,
+                (true, 1) => self.regs.r[rt] = self.bus_read16(addr, bus) as u32,
+                (true, 2) => self.regs.r[rt] = self.bus_read32(addr, bus),
+                (false, 0) => self.bus_write8(addr, self.regs.r[rt] as u8, bus),
+                (false, 1) => self.bus_write16(addr, self.regs.r[rt] as u16, bus),
+                (false, 2) => self.bus_write32(addr, self.regs.r[rt], bus),
+                _ => return self.thumb32_undefined(hw0, hw1, bus),
+            }
+            return 2;
+        }
         // (Falls through to LDRD/STRD for any other unrecognized pattern)
 
         // LDRD/STRD (immediate): default path

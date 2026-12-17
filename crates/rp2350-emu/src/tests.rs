@@ -3424,7 +3424,8 @@ fn enc_vpop(sd: u16, count: u16) -> (u16, u16) {
 
 /// Encode VSEL<cc>.F32 Sd, Sn, Sm (Armv8-M).
 /// cc ∈ {0=EQ, 1=VS, 2=GE, 3=GT}. Prefix 0xFE.
-/// hw0 = 1111 1110 | 0 cc[1] cc[0] D | Vn
+/// hw0 = 1111 1110 | 0 D cc[1] cc[0] | Vn  (D is bit 22 of the instruction, as in every VFP
+/// encoding; llvm-objdump agrees)
 /// hw1 = Vd | 1010 | N 0 M 0 | Vm
 fn enc_vsel(cc: u16, sd: u16, sn: u16, sm: u16) -> (u16, u16) {
     let vd = (sd >> 1) & 0xF;
@@ -3433,14 +3434,14 @@ fn enc_vsel(cc: u16, sd: u16, sn: u16, sm: u16) -> (u16, u16) {
     let n = sn & 1;
     let vm = (sm >> 1) & 0xF;
     let m = sm & 1;
-    let hw0 = 0xFE00 | ((cc & 0x3) << 5) | (d << 4) | vn;
+    let hw0 = 0xFE00 | (d << 6) | ((cc & 0x3) << 4) | vn;
     let hw1 = (vd << 12) | 0x0A00 | (n << 7) | (m << 5) | vm;
     (hw0, hw1)
 }
 
 /// Encode VMAXNM.F32 / VMINNM.F32 (Armv8-M).
 /// `op` = 0 → VMAXNM, `op` = 1 → VMINNM.
-/// hw0 = 1111 1110 | 1 0 0 D | Vn
+/// hw0 = 1111 1110 | 1 D 0 0 | Vn
 /// hw1 = Vd | 1010 | N op M 0 | Vm
 fn enc_vmaxminnm(op: u16, sd: u16, sn: u16, sm: u16) -> (u16, u16) {
     let vd = (sd >> 1) & 0xF;
@@ -3449,7 +3450,7 @@ fn enc_vmaxminnm(op: u16, sd: u16, sn: u16, sm: u16) -> (u16, u16) {
     let n = sn & 1;
     let vm = (sm >> 1) & 0xF;
     let m = sm & 1;
-    let hw0 = 0xFE00 | (1 << 7) | (d << 4) | vn;
+    let hw0 = 0xFE00 | (1 << 7) | (d << 6) | vn;
     let hw1 = (vd << 12) | 0x0A00 | (n << 7) | ((op & 1) << 6) | (m << 5) | vm;
     (hw0, hw1)
 }

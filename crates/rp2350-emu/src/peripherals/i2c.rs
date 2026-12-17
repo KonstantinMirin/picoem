@@ -1,7 +1,7 @@
 //! RP2350 I2C peripheral (Synopsys DW_apb_i2c; datasheet §12.2).
 //!
 //! Phase 2 of the RP2350 peripheral coverage plan (HLD V5 §6 row 2).
-//! I2C0 lives at `0x4009_0000`, I2C1 at `0x4009_4000`.
+//! I2C0 lives at `0x4009_0000`, I2C1 at `0x4009_8000`.
 //!
 //! Mirrors the RP2040 I2C (`rp2040_emu::peripherals::i2c`) verbatim. The
 //! only RP2350 deltas are the NVIC IRQ number
@@ -46,10 +46,11 @@ use picoem_common::clocks::ClockTree;
 use crate::dreq::{DREQ_I2C0_RX, DREQ_I2C0_TX};
 use crate::irq::IRQ_I2C0_IRQ;
 
-/// I2C0 base (RP2350 datasheet §12.3).
+/// I2C0 base (RP2350 datasheet §2.2 address map, §12.2.17).
 pub const I2C0_BASE: u32 = 0x4009_0000;
-/// I2C1 base (RP2350 datasheet §12.3, 4 KB stride).
-pub const I2C1_BASE: u32 = 0x4009_4000;
+/// I2C1 base (RP2350 datasheet §2.2 address map: `I2C1_BASE`
+/// 0x40098000, 32 KB above I2C0).
+pub const I2C1_BASE: u32 = 0x4009_8000;
 
 pub const IC_CON: u32 = 0x00;
 pub const IC_TAR: u32 = 0x04;

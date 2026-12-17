@@ -1525,6 +1525,9 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
                 bus.pending_invalidation_regions = 0;
             }
         }
+        // Asleep at the end of its slice: the rest of the quantum is
+        // slept, not owed (see `CortexM33::sleep_until`).
+        cs[core_id].sleep_until(target);
         // Final refresh so any post-quantum inspection (e.g. tests
         // reading DWT_CYCCNT between steps) sees a current base.
         let cyc = cs[core_id].cycles;
@@ -2787,8 +2790,16 @@ mod stage8_lib_residue {
         emu.bus.atomics.set_wfe_waiting(1);
         emu.bus.atomics.set_halted(0);
         let pre = emu.cores.expect_arm()[1].cycles;
+        let pre_pc = emu.cores.expect_arm()[1].regs.r[15];
+        let q = emu.step_quantum as u64;
         let _ = emu.step().unwrap();
-        assert_eq!(emu.cores.expect_arm()[1].cycles, pre);
+        // Parked: no instruction runs; the quantum is slept, not owed
+        // (`CortexM33::sleep_until`), so the core's time keeps up.
+        let c1 = &emu.cores.expect_arm()[1];
+        assert_eq!(c1.regs.r[15], pre_pc);
+        assert_eq!(c1.counters.decode_execute_cycles, 0);
+        assert_eq!(c1.cycles, pre + q);
+        assert_eq!(c1.counters.wfe_cycles, q);
     }
 
     // ------------------- core_riscv accessor on RiscV emulator -------------------

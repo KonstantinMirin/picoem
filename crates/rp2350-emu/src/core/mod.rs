@@ -752,6 +752,29 @@ impl CortexM33 {
         self.atomics.is_halted(self.core_id as usize)
     }
 
+    /// A core asleep (WFE, or halted / WFI) at the end of its share of a
+    /// quantum spends the rest of it asleep: its cycle count moves to
+    /// `target`, counted as WFE or WFI cycles. Without this the slept
+    /// cycles stay owed and the core replays them as a burst of
+    /// instructions after it wakes, so the code it runs then takes no
+    /// emulated time. No-op for a core that is awake or already at
+    /// `target`.
+    pub(crate) fn sleep_until(&mut self, target: u64) {
+        if self.cycles >= target {
+            return;
+        }
+        let core = self.core_id as usize;
+        let slept = target - self.cycles;
+        if self.atomics.is_wfe_waiting(core) {
+            self.counters.wfe_cycles += slept;
+        } else if self.atomics.is_halted(core) {
+            self.counters.wfi_cycles += slept;
+        } else {
+            return;
+        }
+        self.cycles = target;
+    }
+
     /// Returns `true` if the core is sleeping on WFE.
     pub fn is_wfe_waiting(&self) -> bool {
         self.atomics.is_wfe_waiting(self.core_id as usize)

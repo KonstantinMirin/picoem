@@ -536,3 +536,125 @@ fn i2c_rx_full_interrupt_wakes_a_core_sleeping_in_wfe() {
         "taken at {taken}, RX_FULL at 28337"
     );
 }
+
+/// Sleep is not banked: after the core wakes from WFE, the code it runs
+/// takes emulated time like any other. The core sleeps in WFE until the
+/// I2C0 handler sets a flag (RX_FULL, as above), then stores MARK = 1,
+/// counts r4 down from 1000 (`subs; bne`: at least two cycles an
+/// iteration, so at least 2000 cycles) and stores MARK = 2. Seen with a
+/// 1-cycle step quantum, the two stores must be at least 2000 cycles
+/// apart; a core that replays its sleep as a burst does both in one step.
+///
+/// Image at 0x2000_0000 (VTOR), hand-assembled Thumb:
+///   0x200 wait:  wfe                  bf20
+///   0x202        ldr r0, [pc, #24]    4806  (Align(0x206) + 24 = 0x21c: flag)
+///   0x204        ldr r1, [r0]         6801
+///   0x206        cmp r1, #0           2900
+///   0x208        beq wait             d0fa  (0x208 + 4 - 12 = 0x200)
+///   0x20a        ldr r2, [pc, #20]    4a05  (Align(0x20e) + 20 = 0x220: MARK)
+///   0x20c        movs r3, #1          2301
+///   0x20e        str r3, [r2]         6013
+///   0x210        ldr r4, [pc, #16]    4c04  (Align(0x214) + 16 = 0x224: 1000)
+///   0x212 loop:  subs r4, #1          3c01
+///   0x214        bne loop             d1fd  (0x214 + 4 - 6 = 0x212)
+///   0x216        movs r3, #2          2302
+///   0x218        str r3, [r2]         6013
+///   0x21a        b .                  e7fe
+///   0x21c .word FLAG; 0x220 .word MARK; 0x224 .word 1000
+///   0x240 handler: as in the test above, literals at 0x250 / 0x254.
+#[test]
+fn code_after_a_wfe_wake_takes_emulated_time() {
+    const BASE: u32 = 0x2000_0000;
+    const FLAG: u32 = 0x2000_1000;
+    const MARK: u32 = 0x2000_1004;
+    let mut image = vec![0u8; 0x258];
+    let put32 = |img: &mut Vec<u8>, off: usize, v: u32| {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    let put16s = |img: &mut Vec<u8>, off: usize, hs: &[u16]| {
+        for (k, h) in hs.iter().enumerate() {
+            img[off + 2 * k..off + 2 * k + 2].copy_from_slice(&h.to_le_bytes());
+        }
+    };
+    put32(&mut image, 0, BASE + 0x2000);
+    put32(&mut image, 4, BASE + 0x201);
+    put32(&mut image, 0xD0, BASE + 0x241); // IRQ 36: I2C0
+    put16s(
+        &mut image,
+        0x200,
+        &[
+            0xBF20, 0x4806, 0x6801, 0x2900, 0xD0FA, 0x4A05, 0x2301, 0x6013, 0x4C04, 0x3C01, 0xD1FD,
+            0x2302, 0x6013, 0xE7FE,
+        ],
+    );
+    put32(&mut image, 0x21C, FLAG);
+    put32(&mut image, 0x220, MARK);
+    put32(&mut image, 0x224, 1000);
+    put16s(
+        &mut image,
+        0x240,
+        &[
+            0x4803, 0x2100, 0x6001, 0x4803, 0x2101, 0x6001, 0x4770, 0xBF00,
+        ],
+    );
+    put32(&mut image, 0x250, I2C0_BASE + IC_INTR_MASK);
+    put32(&mut image, 0x254, FLAG);
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut emu = EmulatorBuilder::new(Config {
+        sys_clk_hz: SYS_CLK_HZ,
+    })
+    .step_quantum(1)
+    .build()
+    .unwrap();
+    emu.load_image(BASE, &image);
+    {
+        let core = emu.core_mut(0);
+        core.regs.r[13] = BASE + 0x2000;
+        core.regs.msp = BASE + 0x2000;
+        core.regs.r[15] = BASE + 0x200;
+        core.regs.xpsr |= 1 << 24;
+    }
+    emu.core_mut(1).halt();
+    emu.mmio_write32(0xE000_ED08, BASE); // VTOR
+    emu.mmio_write32(0xE000_E104, 1 << (36 - 32)); // NVIC_ISER1: IRQ 36
+    emu.attach_i2c_target(0, ADDR, register_file(&log));
+    for (off, v) in [
+        (IC_INTR_MASK, 0),
+        (IC_ENABLE, 0),
+        (IC_FS_SCL_HCNT, HCNT),
+        (IC_FS_SCL_LCNT, LCNT),
+        (IC_FS_SPKLEN, SPKLEN),
+        (IC_TAR, ADDR as u32),
+        (IC_ENABLE, 1),
+    ] {
+        emu.mmio_write32(I2C0_BASE + off, v);
+    }
+    emu.mmio_write32(0xE000_E284, 1 << (36 - 32)); // NVIC_ICPR1
+    for k in 0..7 {
+        let stop = if k == 6 { 1 << 9 } else { 0 };
+        emu.mmio_write32(I2C0_BASE + IC_DATA_CMD, (1 << 8) | stop);
+    }
+    emu.mmio_write32(I2C0_BASE + IC_RX_TL, 6);
+    emu.mmio_write32(I2C0_BASE + IC_INTR_MASK, INT_RX_FULL | INT_TX_ABRT);
+
+    let (mut one, mut two) = (None, None);
+    for _ in 0..60_000u64 {
+        emu.step().unwrap();
+        let m = emu.peek(MARK);
+        if m >= 1 && one.is_none() {
+            one = Some(emu.cycles());
+        }
+        if m == 2 {
+            two = Some(emu.cycles());
+            break;
+        }
+    }
+    let (one, two) = (one.expect("MARK = 1"), two.expect("MARK = 2"));
+    assert!(one >= 28_337, "woke at {one}, before RX_FULL at 28337");
+    assert!(
+        two - one >= 2000,
+        "the 1000-iteration loop took {} cycles of emulated time",
+        two - one
+    );
+}

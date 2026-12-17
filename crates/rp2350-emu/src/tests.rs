@@ -30518,10 +30518,18 @@ mod stage4_lib_residue_v2 {
         emu.bus.atomics.set_wfe_waiting(0);
         emu.bus.atomics.set_halted(1);
         let pre_cycles_core0 = emu.cores.expect_arm()[0].cycles;
+        let pre_pc = emu.cores.expect_arm()[0].regs.r[15];
+        let q = emu.step_quantum as u64;
         let _ = emu.step().unwrap();
-        // Core 0 is parked → its cycle counter must be unchanged.
-        let post_cycles_core0 = emu.cores.expect_arm()[0].cycles;
-        assert_eq!(pre_cycles_core0, post_cycles_core0);
+        // Core 0 is parked → no instruction runs (PC and executed
+        // cycles unchanged); the quantum is slept, not owed, so its
+        // cycle count advances to the quantum's end as WFE cycles
+        // (`CortexM33::sleep_until`).
+        let c0 = &emu.cores.expect_arm()[0];
+        assert_eq!(c0.regs.r[15], pre_pc);
+        assert_eq!(c0.counters.decode_execute_cycles, 0);
+        assert_eq!(c0.cycles, pre_cycles_core0 + q);
+        assert_eq!(c0.counters.wfe_cycles, q);
     }
 
     // ------------------- run_pair_arm: exclusive-monitor snoop (line 1477) -------------------

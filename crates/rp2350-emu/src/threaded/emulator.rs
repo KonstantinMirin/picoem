@@ -815,6 +815,9 @@ fn core_worker_body(
                 }
             }
         }
+        // Asleep at the end of the quantum: the rest of it is slept, not
+        // owed (see `CortexM33::sleep_until`).
+        core.sleep_until(target);
         core.ppb.update_latest_cycles(core.cycles());
 
         // Phase 4 Stage B (HLD V7 §4.1): per-core SysTick advance.

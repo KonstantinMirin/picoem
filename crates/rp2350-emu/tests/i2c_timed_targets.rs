@@ -433,3 +433,106 @@ fn targets_per_bus_and_the_other_bus_unchanged() {
         0
     );
 }
+
+// --- Through the NVIC ------------------------------------------------------
+
+/// A thread-mode core sleeping in a `wfe; b .-2` loop (embassy-executor's
+/// thread `Executor::run` parks the same way) must take the I2C0
+/// interrupt when RX_FULL rises: RP2350 datasheet Table 210 (M33 SCR),
+/// SEVONPEND = 0: "Only enabled interrupts or events can wakeup the
+/// processor". The handler does what embassy-rp's `InterruptHandler`
+/// does first (IC_INTR_MASK = 0), then sets a flag.
+///
+/// Image at 0x2000_0000 (VTOR), hand-assembled Thumb:
+///   0x200 main:    wfe                  bf20
+///   0x202          b main               e7fd  (0x202 + 4 - 6 = 0x200)
+///   0x210 handler: ldr r0, [pc, #12]    4803  (Align(0x214) + 12 = 0x220)
+///   0x212          movs r1, #0          2100
+///   0x214          str r1, [r0]         6001
+///   0x216          ldr r0, [pc, #12]    4803  (Align(0x21a) + 12 = 0x224)
+///   0x218          movs r1, #1          2101
+///   0x21a          str r1, [r0]         6001
+///   0x21c          bx lr                4770
+///   0x21e          nop                  bf00
+///   0x220          .word 0x4009_0030 (I2C0 IC_INTR_MASK)
+///   0x224          .word 0x2000_1000 (flag)
+/// Vector 16 + 36 = 52 (offset 0xd0) = handler | 1.
+#[test]
+fn i2c_rx_full_interrupt_wakes_a_core_sleeping_in_wfe() {
+    const BASE: u32 = 0x2000_0000;
+    const FLAG: u32 = 0x2000_1000;
+    let mut image = vec![0u8; 0x228];
+    let put32 = |img: &mut Vec<u8>, off: usize, v: u32| {
+        img[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    put32(&mut image, 0, BASE + 0x2000); // initial SP
+    put32(&mut image, 4, BASE + 0x201); // reset
+    put32(&mut image, 0xD0, BASE + 0x211); // IRQ 36: I2C0
+    let code: [u16; 16] = [
+        0xBF20, 0xE7FD, 0, 0, 0, 0, 0, 0, // main, pad to 0x210
+        0x4803, 0x2100, 0x6001, 0x4803, 0x2101, 0x6001, 0x4770, 0xBF00,
+    ];
+    for (k, h) in code.iter().enumerate() {
+        image[0x200 + 2 * k..0x202 + 2 * k].copy_from_slice(&h.to_le_bytes());
+    }
+    put32(&mut image, 0x220, I2C0_BASE + IC_INTR_MASK);
+    put32(&mut image, 0x224, FLAG);
+
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let mut emu = EmulatorBuilder::new(Config {
+        sys_clk_hz: SYS_CLK_HZ,
+    })
+    .step_quantum(1)
+    .build()
+    .unwrap();
+    emu.load_image(BASE, &image);
+    {
+        let core = emu.core_mut(0);
+        core.regs.r[13] = BASE + 0x2000;
+        core.regs.msp = BASE + 0x2000;
+        core.regs.r[15] = BASE + 0x200;
+        core.regs.xpsr |= 1 << 24;
+    }
+    emu.core_mut(1).halt();
+    emu.mmio_write32(0xE000_ED08, BASE); // VTOR
+    emu.mmio_write32(0xE000_E104, 1 << (36 - 32)); // NVIC_ISER1: IRQ 36
+    emu.attach_i2c_target(0, ADDR, register_file(&log));
+    // embassy-rp `new_async`: mask everything, then unpend the NVIC line
+    // (the reset mask 0x8FF may have latched it).
+    for (off, v) in [
+        (IC_INTR_MASK, 0),
+        (IC_ENABLE, 0),
+        (IC_FS_SCL_HCNT, HCNT),
+        (IC_FS_SCL_LCNT, LCNT),
+        (IC_FS_SPKLEN, SPKLEN),
+        (IC_TAR, ADDR as u32),
+        (IC_ENABLE, 1),
+    ] {
+        emu.mmio_write32(I2C0_BASE + off, v);
+    }
+    emu.mmio_write32(0xE000_E284, 1 << (36 - 32)); // NVIC_ICPR1
+    // read_async_internal: commands, then RX_TL and the mask.
+    for k in 0..7 {
+        let stop = if k == 6 { 1 << 9 } else { 0 };
+        emu.mmio_write32(I2C0_BASE + IC_DATA_CMD, (1 << 8) | stop);
+    }
+    emu.mmio_write32(I2C0_BASE + IC_RX_TL, 6);
+    emu.mmio_write32(I2C0_BASE + IC_INTR_MASK, INT_RX_FULL | INT_TX_ABRT);
+    // Seven reads: START hold 150 + 8 x 9 bits - 1 bit = 71 bits x 397 =
+    // 28187, so RX_FULL at 28337. Allow a generous margin for the core.
+    let mut taken = None;
+    for n in 1..=40_000u64 {
+        emu.step().unwrap();
+        if emu.peek(FLAG) == 1 {
+            taken = Some(n);
+            break;
+        }
+    }
+    assert_eq!(emu.mmio_read32(I2C0_BASE + IC_RXFLR), 7);
+    assert_eq!(emu.mmio_read32(I2C0_BASE + IC_INTR_MASK), 0, "handler ran");
+    let taken = taken.expect("the I2C0 interrupt was never taken");
+    assert!(
+        (28_337..28_337 + 64).contains(&taken),
+        "taken at {taken}, RX_FULL at 28337"
+    );
+}

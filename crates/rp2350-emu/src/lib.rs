@@ -1144,10 +1144,14 @@ impl Emulator {
         match &mut self.cores {
             Cores::Arm(arm) => {
                 for i in 0..2 {
-                    // WFE wake: event flag clears WFE sleep. Consume
-                    // (AcqRel swap to false) pairs with `sev_both`'s
-                    // Release.
-                    if self.bus.atomics.is_wfe_waiting(i) && self.bus.atomics.event_flag_consume(i)
+                    // WFE wake: the event flag (consumed: AcqRel swap to
+                    // false, pairs with `sev_both`'s Release), or a pending
+                    // enabled interrupt / exception, which leaves the event
+                    // flag alone (datasheet Table 210, SCR.SEVONPEND = 0).
+                    // The next step() merges and takes it.
+                    if self.bus.atomics.is_wfe_waiting(i)
+                        && (self.bus.atomics.event_flag_consume(i)
+                            || arm[i].wfe_wakeup_pending(self.bus.atomics.irq_pending_load(i)))
                     {
                         self.bus.atomics.clear_wfe_waiting(i);
                     }

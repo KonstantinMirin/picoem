@@ -764,20 +764,24 @@ fn core_worker_body(
     for _ in 0..n {
         target = target.wrapping_add(step_q as u64);
 
-        // WFE wake: consume the event_flag and clear wfe_waiting so the
-        // step loop resumes execution. WFI wake is Phase 5. Pairs with
-        // `CoreAtomics::sev_both`'s `Release` store on the SEV caller
-        // side via `event_flag_consume`'s `AcqRel` swap.
-        if shared.atomics.is_wfe_waiting(idx) && shared.atomics.event_flag_consume(idx) {
-            shared.atomics.clear_wfe_waiting(idx);
-        }
-
         // Merge coordinator-/peer-asserted IRQs into this core's NVIC.
         // `take_irq_pending` is an `AcqRel` swap-to-zero — the non-zero
         // return is the consume-and-merge trigger (LLD V7 §2).
         let pending = shared.atomics.take_irq_pending(idx);
         if pending != 0 {
             core.ppb.merge_irq_pending(pending);
+        }
+
+        // WFE wake: consume the event_flag, or a pending enabled
+        // interrupt / exception (datasheet Table 210, SCR.SEVONPEND = 0;
+        // checked after the merge above so the NVIC holds it), and clear
+        // wfe_waiting so the step loop resumes execution. WFI wake is
+        // Phase 5. Pairs with `CoreAtomics::sev_both`'s `Release` store on
+        // the SEV caller side via `event_flag_consume`'s `AcqRel` swap.
+        if shared.atomics.is_wfe_waiting(idx)
+            && (shared.atomics.event_flag_consume(idx) || core.wfe_wakeup_pending(0))
+        {
+            shared.atomics.clear_wfe_waiting(idx);
         }
 
         // Hoist the cross-thread atomic loads out of the inner hot path.

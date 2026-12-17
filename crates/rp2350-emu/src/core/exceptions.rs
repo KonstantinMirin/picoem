@@ -568,6 +568,19 @@ impl CortexM33 {
         exc_prio < self.execution_priority()
     }
 
+    /// True if a pending exception is a WFE wake-up event: an enabled
+    /// external interrupt pending in the NVIC, or not yet merged into it
+    /// (`unmerged`, the peripheral-asserted mask), or a pending NMI /
+    /// PendSV / SysTick. RP2350 datasheet Table 210 (M33 SCR), SEVONPEND
+    /// = 0: "Only enabled interrupts or events can wakeup the processor".
+    /// SEVONPEND = 1 (disabled interrupts wake too) is not modelled.
+    pub(crate) fn wfe_wakeup_pending(&self, unmerged: u64) -> bool {
+        use crate::bus::ppb::{ICSR_NMIPENDSET, ICSR_PENDSTSET, ICSR_PENDSVSET};
+        (unmerged != 0 && self.ppb.any_pending_enabled(unmerged))
+            || self.ppb.highest_priority_pending_irq().is_some()
+            || self.ppb.icsr & (ICSR_NMIPENDSET | ICSR_PENDSVSET | ICSR_PENDSTSET) != 0
+    }
+
     /// Attempt to take the highest-priority pending exception at this
     /// instruction boundary, unified across NMI, PendSV, SysTick, and
     /// external NVIC IRQs. ARMv8-M §B3.7 mandates a single priority

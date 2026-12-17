@@ -564,8 +564,14 @@ impl CortexM33 {
     /// coproc is 10 or 11.
     pub(crate) fn fpu_execute<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
         let coproc = ((hw1 >> 8) & 0xF) as u8;
-        if coproc == 11 {
-            // Double-precision not present on RP2350
+        // FPv5-SP has no double-precision arithmetic, but the doubleword transfers on cp11 are
+        // architected (VMOV between two core registers and a D register; VLDR/VSTR.64;
+        // VLDM/VSTM/VPUSH/VPOP of D registers) and compilers emit them to save d8-d15 and move
+        // f64 values. Every other cp11 encoding is undefined, decided here before any FP state
+        // changes.
+        let cp11_vmov = (hw0 & 0xFFE0) == 0xEC40;
+        let cp11_load_store = (hw0 >> 9) == 0b111_0110 && (hw0 & 0x01A0) != 0;
+        if coproc == 11 && !(cp11_vmov || cp11_load_store) {
             return self.thumb32_undefined(hw0, hw1, bus);
         }
 
@@ -591,6 +597,16 @@ impl CortexM33 {
             }
         }
         self.regs.control |= crate::core::exceptions::CONTROL_FPCA;
+
+        if coproc == 11 {
+            // A doubleword transfer (checked above), after the lazy FP save and FPCA like every
+            // FP instruction. Each D register is the pair of S registers it aliases.
+            return if cp11_vmov {
+                self.fpu_vmov_core_pair_double(hw0, hw1)
+            } else {
+                self.fpu_load_store_double(hw0, hw1, bus)
+            };
+        }
 
         // Armv8-M FP extensions (VSEL, VMAXNM, VMINNM) are encoded with the
         // 0xFE prefix; the existing VFPv4 ops live under 0xEE.
@@ -621,13 +637,14 @@ impl CortexM33 {
     // -- Armv8-M data-processing extensions (VSEL / VMAXNM / VMINNM) --------
     //
     // Shared prefix hw0[15:8]=0xFE. The high bit hw0[7] splits the family:
-    //   hw0[7]=0  → VSEL<cc>   (hw0[6:5]=cc, cc in {EQ,VS,GE,GT})
-    //   hw0[7]=1  → VMAXNM/VMINNM (hw1[6]=op: 0=max, 1=min; hw0[6:5]=00)
+    //   hw0[7]=0  → VSEL<cc>   (hw0[5:4]=cc, cc in {EQ,VS,GE,GT})
+    //   hw0[7]=1  → VMAXNM/VMINNM (hw1[6]=op: 0=max, 1=min; hw0[5:4]=00)
+    // D is hw0[6] (bit 22 of the instruction, as in every VFP encoding; Armv8-M ARM, VSEL and
+    // VMAXNM T1) and cc is hw0[5:4].
 
     fn fpu_v8m_dp(&mut self, hw0: u16, hw1: u16) -> u32 {
-        // The 0xFE family encodes D at hw0[4].
         let vd = ((hw1 >> 12) & 0xF) as usize;
-        let d = ((hw0 >> 4) & 1) as usize;
+        let d = ((hw0 >> 6) & 1) as usize;
         let sd = (vd << 1) | d;
         let vn = (hw0 & 0xF) as usize;
         let n = ((hw1 >> 7) & 1) as usize;
@@ -635,8 +652,8 @@ impl CortexM33 {
         let sm = vfp_sm(hw1);
 
         if hw0 & 0x80 == 0 {
-            // VSEL<cc>.F32 — hw0[6:5] = cc: 00=EQ, 01=VS, 10=GE, 11=GT
-            let cc = (hw0 >> 5) & 0x3;
+            // VSEL<cc>.F32 — hw0[5:4] = cc: 00=EQ, 01=VS, 10=GE, 11=GT
+            let cc = (hw0 >> 4) & 0x3;
             let take_sn = self.vsel_condition_holds(cc);
             self.regs.s[sd] = if take_sn {
                 self.regs.s[sn]
@@ -644,7 +661,7 @@ impl CortexM33 {
                 self.regs.s[sm]
             };
             1
-        } else if (hw0 >> 5) & 0x3 == 0 {
+        } else if (hw0 >> 4) & 0x3 == 0 {
             // VMAXNM / VMINNM
             //
             // Per DDI0553 §D1.2.88: these set IOC when either input is a
@@ -1125,6 +1142,95 @@ impl CortexM33 {
     // For multiple (VLDM/VSTM): P and U determine direction
     //   Sd = (Vd << 1) | D  (first register)
     //   Count = imm8 (number of single registers)
+
+    // Doubleword transfers on cp11, as pairs of S registers.
+
+    /// VMOV Rt, Rt2, Dm / VMOV Dm, Rt, Rt2: `1110 1100 010 op Rt2 | Rt 1011 00 M 1 Vm`.
+    fn fpu_vmov_core_pair_double(&mut self, hw0: u16, hw1: u16) -> u32 {
+        let to_core = (hw0 >> 4) & 1 == 1;
+        let rt2 = (hw0 & 0xF) as usize;
+        let rt = ((hw1 >> 12) & 0xF) as usize;
+        let dm = ((((hw1 >> 5) & 1) << 4) | (hw1 & 0xF)) as usize;
+        let s = 2 * dm;
+        if s + 1 >= 32 {
+            return 1;
+        }
+        if to_core {
+            self.regs.r[rt] = self.regs.s[s].to_bits();
+            self.regs.r[rt2] = self.regs.s[s + 1].to_bits();
+        } else {
+            self.regs.s[s] = f32::from_bits(self.regs.r[rt]);
+            self.regs.s[s + 1] = f32::from_bits(self.regs.r[rt2]);
+        }
+        1
+    }
+
+    /// VLDR/VSTR.64 and VLDM/VSTM (D): the cp10 forms with `Dd = D:Vd` (S index `2 Dd`) and,
+    /// for the multiple forms, `imm8` words (an odd `imm8`, FLDMX/FSTMX, moves `imm8 - 1`).
+    fn fpu_load_store_double<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
+        let p = (hw0 >> 8) & 1;
+        let u = (hw0 >> 7) & 1;
+        let w = (hw0 >> 5) & 1;
+        let l = (hw0 >> 4) & 1;
+        let rn = (hw0 & 0xF) as usize;
+        let dd = ((((hw0 >> 6) & 1) << 4) | ((hw1 >> 12) & 0xF)) as usize;
+        let first = 2 * dd;
+        let imm8 = (hw1 & 0xFF) as u32;
+        let (start, words, writeback) = if p == 1 && w == 0 {
+            let base = if rn == 15 {
+                self.read_pc() & !0x3
+            } else {
+                self.regs.r[rn]
+            };
+            let offset = imm8 << 2;
+            let addr = if u != 0 {
+                base.wrapping_add(offset)
+            } else {
+                base.wrapping_sub(offset)
+            };
+            (addr, 2usize, None)
+        } else {
+            let words = (imm8 & !1) as usize;
+            if words == 0 {
+                return self.thumb32_undefined(hw0, hw1, bus);
+            }
+            let base = self.regs.r[rn];
+            let bytes = (imm8 as u32) << 2;
+            let start = if u != 0 {
+                base
+            } else {
+                base.wrapping_sub(bytes)
+            };
+            let after = if u != 0 {
+                base.wrapping_add(bytes)
+            } else {
+                base.wrapping_sub(bytes)
+            };
+            (start, words, (w != 0).then_some(after))
+        };
+        let mut addr = start;
+        for i in 0..words {
+            let reg = first + i;
+            if reg >= 32 {
+                break;
+            }
+            if l != 0 {
+                self.regs.s[reg] = f32::from_bits(self.bus_read32(addr, bus));
+            } else {
+                self.bus_write32(addr, self.regs.s[reg].to_bits(), bus);
+            }
+            addr = addr.wrapping_add(4);
+        }
+        if let Some(v) = writeback {
+            self.regs.r[rn] = v;
+        }
+        // The cp10 forms' costs: a load 1 + N, a store N (N words).
+        if l != 0 {
+            1 + words as u32
+        } else {
+            words as u32
+        }
+    }
 
     fn fpu_load_store<B: CoreBus>(&mut self, hw0: u16, hw1: u16, bus: &mut B) -> u32 {
         let p = (hw0 >> 8) & 1;
@@ -1638,12 +1744,7 @@ pub(crate) fn canonicalize_nan_unary_for_test(result: f32, a: f32) -> f32 {
 }
 
 #[cfg(test)]
-pub(crate) fn canonicalize_nan_fma_for_test(
-    result: f32,
-    addend: f32,
-    op1: f32,
-    op2: f32,
-) -> f32 {
+pub(crate) fn canonicalize_nan_fma_for_test(result: f32, addend: f32, op1: f32, op2: f32) -> f32 {
     canonicalize_nan_fma(result, addend, op1, op2)
 }
 

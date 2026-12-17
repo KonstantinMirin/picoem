@@ -25,7 +25,7 @@
 //! | Offset | Name       | Access | Notes                              |
 //! |--------|------------|--------|------------------------------------|
 //! | `0x00+` | `CHn_CSR..TOP` | R/W | Per-slice 5-word bank (stride 0x14) |
-//! | `0xF0` | `EN`       | R/W    | 12-bit mask; 1 = slice N runs       |
+//! | `0xF0` | `EN`       | R/W    | Alias of every slice's `CSR.EN`     |
 //! | `0xF4` | `INTR`     | W1C    | Per-slice wrap latch (12 bits)      |
 //! | `0xF8` | `INTE0`    | R/W    | Interrupt enable (slices 0..7)      |
 //! | `0xFC` | `INTF0`    | R/W    | Interrupt force (slices 0..7)       |
@@ -145,7 +145,6 @@ impl Default for PwmSlice {
 
 pub struct PwmRegs {
     slices: [PwmSlice; PWM_SLICE_COUNT],
-    en: u16,
     intr: u16,
     inte: u16,
     intf: u16,
@@ -166,7 +165,6 @@ impl PwmRegs {
     pub fn new(nvic_irq_wrap0: u32, nvic_irq_wrap1: u32) -> Self {
         Self {
             slices: [PwmSlice::new(); PWM_SLICE_COUNT],
-            en: 0,
             intr: 0,
             inte: 0,
             intf: 0,
@@ -208,7 +206,29 @@ impl PwmRegs {
     }
 
     pub fn is_idle(&self) -> bool {
-        self.en == 0 && self.intr == 0 && (self.intf & self.inte) == 0
+        self.en() == 0 && self.intr == 0 && (self.intf & self.inte) == 0
+    }
+
+    /// The `EN` register: bit N is slice N's `CSR.EN`. Datasheet §12.5,
+    /// EN register: "This register aliases the CSR_EN bits for all
+    /// channels ... For each channel, there is only one physical EN
+    /// register bit, which can be accessed through here or CHx_CSR."
+    fn en(&self) -> u16 {
+        self.slices
+            .iter()
+            .enumerate()
+            .fold(0, |en, (i, s)| en | ((((s.csr & CSR_EN) != 0) as u16) << i))
+    }
+
+    /// Write the `EN` alias: set or clear each slice's `CSR.EN`.
+    fn set_en(&mut self, en: u16) {
+        for (i, s) in self.slices.iter_mut().enumerate() {
+            if (en >> i) & 1 != 0 {
+                s.csr |= CSR_EN;
+            } else {
+                s.csr &= !CSR_EN;
+            }
+        }
     }
 
     fn decode_slice_offset(offset: u32) -> Option<(usize, u32)> {
@@ -248,7 +268,7 @@ impl PwmRegs {
             };
         }
         match offset {
-            EN => self.en as u32,
+            EN => self.en() as u32,
             INTR => self.intr as u32,
             INTE0 => (self.inte & WRAP0_MASK) as u32,
             INTF0 => (self.intf & WRAP0_MASK) as u32,
@@ -300,9 +320,9 @@ impl PwmRegs {
         }
         match offset {
             EN => {
-                let mut stored = self.en as u32;
+                let mut stored = self.en() as u32;
                 apply_alias_rmw(&mut stored, value, alias);
-                self.en = (stored as u16) & SLICE_MASK;
+                self.set_en((stored as u16) & SLICE_MASK);
                 self.route_irq(irqs);
             }
             INTR => {
@@ -356,10 +376,10 @@ impl PwmRegs {
             return;
         }
         for slice_idx in 0..PWM_SLICE_COUNT {
-            let globally_enabled = (self.en & (1u16 << slice_idx)) != 0;
             let slice = &mut self.slices[slice_idx];
-            let locally_enabled = (slice.csr & CSR_EN) != 0;
-            if !globally_enabled || !locally_enabled {
+            // CSR.EN is the slice's one enable bit; the global EN
+            // register aliases it.
+            if (slice.csr & CSR_EN) == 0 {
                 continue;
             }
 
@@ -554,7 +574,7 @@ mod tests {
         let mut irqs = 0u64;
         p.write32(EN, 0x03, 0, &mut irqs);
         p.write32(EN, 0x0C, 2, &mut irqs);
-        assert_eq!(p.en, 0x0F);
+        assert_eq!(p.read32(EN), 0x0F);
     }
 
     // DIV=0 (raw divisor 0): counter must stay frozen and no panic.
@@ -738,5 +758,63 @@ mod tests {
             "expected one warn per distinct slice; got {} in {:?}",
             matches, *events
         );
+    }
+
+    // --- EN aliases CSR.EN (datasheet §12.5, EN register) ---------------
+
+    /// Oracle: the datasheet's EN description ("only one physical EN
+    /// register bit, which can be accessed through here or CHx_CSR").
+    /// Writing EN, through the normal, SET and CLR aliases, sets and
+    /// clears each slice's CSR.EN; reading EN reads them back. Seeded
+    /// fault: a separate EN latch (the pre-fix model) leaves CSR.EN at 0
+    /// after the EN write and fails the first assertion.
+    #[test]
+    fn en_aliases_every_slice_csr_en() {
+        let mut p = new_pwm();
+        let mut irqs = 0u64;
+        // Normal write: slices 0 and 2.
+        p.write32(EN, 0b101, 0, &mut irqs);
+        assert_eq!(p.read32(SLICE_CSR) & CSR_EN, CSR_EN);
+        assert_eq!(p.read32(SLICE_STRIDE + SLICE_CSR) & CSR_EN, 0);
+        assert_eq!(p.read32(2 * SLICE_STRIDE + SLICE_CSR) & CSR_EN, CSR_EN);
+        // SET alias (alias 2): slice 11 joins, the others stay.
+        p.write32(EN, 1 << 11, 2, &mut irqs);
+        assert_eq!(p.read32(11 * SLICE_STRIDE + SLICE_CSR) & CSR_EN, CSR_EN);
+        assert_eq!(p.read32(EN), (1 << 11) | 0b101);
+        // CLR alias (alias 3): slice 0 leaves.
+        p.write32(EN, 1, 3, &mut irqs);
+        assert_eq!(p.read32(SLICE_CSR) & CSR_EN, 0);
+        assert_eq!(p.read32(EN), (1 << 11) | 0b100);
+        // XOR alias (alias 1) toggles.
+        p.write32(EN, 0b110, 1, &mut irqs);
+        assert_eq!(p.read32(EN), (1 << 11) | 0b010);
+        // A CSR write shows in EN, and the other CSR bits survive an EN write.
+        p.write32(
+            5 * SLICE_STRIDE + SLICE_CSR,
+            CSR_EN | CSR_PH_CORRECT,
+            0,
+            &mut irqs,
+        );
+        assert_eq!(p.read32(EN), (1 << 11) | (1 << 5) | 0b010);
+        p.write32(EN, 0, 0, &mut irqs);
+        assert_eq!(p.read32(5 * SLICE_STRIDE + SLICE_CSR), CSR_PH_CORRECT);
+        assert_eq!(p.read32(EN), 0);
+    }
+
+    /// A batch start through EN alone runs the slices, and in step:
+    /// counters preset to a stagger keep it. The pre-fix model needed
+    /// CSR.EN as well and left both counters at their presets.
+    #[test]
+    fn en_batch_start_runs_slices_in_step() {
+        let mut p = new_pwm();
+        let mut irqs = 0u64;
+        for slice in 0..2u32 {
+            p.write32(slice * SLICE_STRIDE + SLICE_TOP, 999, 0, &mut irqs);
+        }
+        p.write32(SLICE_STRIDE + SLICE_CTR, 250, 0, &mut irqs);
+        p.write32(EN, 0b11, 0, &mut irqs);
+        p.tick(100, &default_tree(), &mut irqs);
+        assert_eq!(p.read32(SLICE_CTR), 100);
+        assert_eq!(p.read32(SLICE_STRIDE + SLICE_CTR), 350);
     }
 }

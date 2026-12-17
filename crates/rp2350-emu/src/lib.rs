@@ -151,6 +151,7 @@ pub use self::core::CoreCounters;
 pub use self::core::CortexM33;
 pub use self::core_riscv::Hazard3;
 pub use self::memory::Memory;
+pub use self::peripherals::i2c::I2cTarget;
 pub use self::sio::Sio;
 
 pub use picoem_common::Pacer;
@@ -1404,6 +1405,67 @@ impl Emulator {
         } else {
             self.bus.read32(addr, 0)
         }
+    }
+
+    /// Attach an I2C target device to I2C`bus` (0 or 1) at its 7-bit
+    /// `address`, replacing and returning any target already at that
+    /// address. A bus can carry several targets. Attaching selects the
+    /// timed I2C model on that bus (see [`peripherals::i2c`]); an
+    /// address with no target NACKs.
+    ///
+    /// Works in either execution model: before a Threaded emulator's
+    /// first run the target moves with the bus into the threaded
+    /// runtime; after it, it is attached there.
+    ///
+    /// # Panics
+    /// If `bus` is not 0 or 1, or `address` is above `0x7F`.
+    pub fn attach_i2c_target(
+        &mut self,
+        bus: usize,
+        address: u8,
+        target: Box<dyn I2cTarget>,
+    ) -> Option<Box<dyn I2cTarget>> {
+        self.with_i2c(bus, |i2c| i2c.attach_target(address, target))
+    }
+
+    /// Select the timed I2C model (`true`) or the zero-time model
+    /// (`false`, the default) on I2C`bus` (0 or 1). Attaching a target
+    /// selects the timed model already; this is for a timed bus without
+    /// targets, or to go back.
+    ///
+    /// # Panics
+    /// If `bus` is not 0 or 1.
+    pub fn set_i2c_timed(&mut self, bus: usize, timed: bool) {
+        self.with_i2c(bus, |i2c| i2c.set_timed(timed));
+    }
+
+    /// Analog SCL rise time of I2C`bus` (0 or 1) in `clk_sys` cycles,
+    /// added to every SCL rising edge of the timed model (default 0).
+    ///
+    /// # Panics
+    /// If `bus` is not 0 or 1.
+    pub fn set_i2c_scl_rise_cycles(&mut self, bus: usize, cycles: u32) {
+        self.with_i2c(bus, |i2c| i2c.set_scl_rise_cycles(cycles));
+    }
+
+    /// Run `f` on I2C instance `bus`, wherever it lives (the Serial bus,
+    /// or the threaded runtime once promoted).
+    fn with_i2c<R>(
+        &mut self,
+        bus: usize,
+        f: impl FnOnce(&mut peripherals::i2c::I2cRegs) -> R,
+    ) -> R {
+        assert!(bus < 2, "I2C bus {bus} does not exist (0 or 1)");
+        #[cfg(all(
+            feature = "threading",
+            target_arch = "x86_64",
+            any(target_os = "windows", target_os = "linux")
+        ))]
+        if let Some(threaded) = &self.threaded {
+            let mut apb = threaded.shared().peripherals.apb.lock().unwrap();
+            return f(&mut apb.i2c[bus]);
+        }
+        f(&mut self.bus.i2c[bus])
     }
 }
 

@@ -15883,12 +15883,17 @@ mod stage2_pwm_coverage {
         let mut p = new_pwm();
         let mut irqs = 0u64;
         // Slice offsets: CSR=0x00 stride=0x14. TOP=0x10.
-        p.write32(0x00, CSR_EN, 0, &mut irqs); // slice 0 local-enabled
+        // EN aliases each slice's CSR.EN (datasheet §12.5, EN register:
+        // "only one physical EN register bit, which can be accessed
+        // through here or CHx_CSR"), so a slice is disabled by either
+        // path clearing its one bit.
+        p.write32(0x00, CSR_EN, 0, &mut irqs); // slice 0 enabled
         p.write32(0x10, 100, 0, &mut irqs); // slice 0 TOP = 100
-        p.write32(EN, 1, 0, &mut irqs); // slice 0 globally enabled
-        p.write32(SLICE_STRIDE, CSR_EN, 0, &mut irqs); // slice 1 local
+        p.write32(SLICE_STRIDE, CSR_EN, 0, &mut irqs); // slice 1 enabled
         p.write32(SLICE_STRIDE + 0x10, 100, 0, &mut irqs);
-        // slice 1 NOT globally enabled — `continue` arm.
+        p.write32(EN, 1, 0, &mut irqs); // EN = slice 0 only: clears slice 1
+        assert_eq!(p.read32(SLICE_STRIDE) & CSR_EN, 0);
+        // slice 1 disabled — `continue` arm.
         p.tick(1_000, &tree(), &mut irqs);
         assert!(p.read32(INTR) & (1 << 0) != 0);
         assert!(p.read32(INTR) & (1 << 1) == 0);
@@ -32752,8 +32757,12 @@ mod stage6_periph_long_tail {
         fn slice_locally_disabled_does_not_advance() {
             let mut p = new_pwm();
             let mut irqs = 0u64;
-            // Globally enable but locally disable (CSR_EN=0 but EN bit set).
+            // EN aliases CSR.EN (datasheet §12.5, EN register): there is
+            // one enable bit, so "EN set, CSR_EN clear" can't exist. EN
+            // sets it, a CSR write without EN clears it again.
             p.write32(EN, 1, 0, &mut irqs);
+            p.write32(SLICE_CSR_OFFSET(), 0, 0, &mut irqs);
+            assert_eq!(p.read32(EN), 0);
             p.tick(100, &tree(), &mut irqs);
             // CTR stays 0 because CSR_EN is clear.
             let ctr = p.read32(SLICE_CTR_OFFSET());

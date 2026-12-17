@@ -1,6 +1,7 @@
 //! Cortex-M33 instructions that rustc/LLVM emits for `thumbv8m.main-none-eabihf` and that 0.2.6
 //! got wrong: doubleword FP transfers on cp11 (VPUSH/VPOP/VLDR/VSTR of D registers, VMOV core
-//! pair <-> D), the D and cc fields of VSEL/VMAXNM/VMINNM, and LDA/STL. Each runs a few
+//! pair <-> D), the D and cc fields of VSEL/VMAXNM/VMINNM, LDA/STL, and their exclusive forms
+//! LDAEX/STLEX (byte, halfword, word). Each runs a few
 //! instructions from SRAM on core 0; the encodings are llvm-objdump's (`--mcpu=cortex-m33`)
 //! decoding of the halfwords given, the expected results the Armv8-M ARM's.
 
@@ -135,4 +136,57 @@ fn stl_stores_one_word() {
     });
     assert_eq!(emu.peek(DATA), 0x1234_5678);
     assert_eq!(emu.peek(DATA + 4), 0xAAAA_AAAA, "the next word untouched");
+}
+
+#[test]
+fn ldaex_stlex_round_trip_through_the_monitor() {
+    // ldaex r1, [r0]; adds r1, #1; stlex r2, r1, [r0]
+    let emu = run(&[0xE8D0, 0x1FEF, 0x3101, 0xE8C0, 0x1FE2], |e| {
+        e.core_mut(0).regs.r[0] = DATA;
+        e.core_mut(0).regs.r[2] = 0xFFFF_FFFF;
+        e.poke(DATA, 41);
+        e.poke(DATA + 4, 0xAAAA_AAAA);
+    });
+    assert_eq!(emu.core(0).regs.r[1], 42);
+    assert_eq!(emu.core(0).regs.r[2], 0, "stlex succeeded");
+    assert_eq!(emu.peek(DATA), 42);
+    assert_eq!(emu.peek(DATA + 4), 0xAAAA_AAAA, "the next word untouched");
+}
+
+#[test]
+fn stlex_without_ldaex_fails_and_stores_nothing() {
+    // stlex r2, r1, [r0]
+    let emu = run(&[0xE8C0, 0x1FE2], |e| {
+        e.core_mut(0).regs.r[0] = DATA;
+        e.core_mut(0).regs.r[1] = 7;
+        e.poke(DATA, 41);
+    });
+    assert_eq!(
+        emu.core(0).regs.r[2],
+        1,
+        "stlex failed: the monitor was open"
+    );
+    assert_eq!(emu.peek(DATA), 41);
+}
+
+#[test]
+fn byte_and_halfword_acquire_release_exclusives() {
+    // ldaexb r1, [r0]; stlexb r2, r1, [r3]  (r3 = r0 + 1: same monitored word)
+    let emu = run(&[0xE8D0, 0x1FCF, 0xE8C3, 0x1FC2], |e| {
+        e.core_mut(0).regs.r[0] = DATA;
+        e.core_mut(0).regs.r[3] = DATA + 1;
+        e.poke(DATA, 0x0000_00AB);
+    });
+    assert_eq!(emu.core(0).regs.r[1], 0xAB, "ldaexb zero-extends");
+    assert_eq!(emu.core(0).regs.r[2], 0);
+    assert_eq!(emu.peek(DATA), 0x0000_ABAB, "stlexb wrote one byte");
+    // ldaexh r1, [r0]; stlexh r2, r1, [r3]  (r3 = r0 + 2)
+    let emu = run(&[0xE8D0, 0x1FDF, 0xE8C3, 0x1FD2], |e| {
+        e.core_mut(0).regs.r[0] = DATA;
+        e.core_mut(0).regs.r[3] = DATA + 2;
+        e.poke(DATA, 0x0000_BEEF);
+    });
+    assert_eq!(emu.core(0).regs.r[1], 0xBEEF, "ldaexh zero-extends");
+    assert_eq!(emu.core(0).regs.r[2], 0);
+    assert_eq!(emu.peek(DATA), 0xBEEF_BEEF, "stlexh wrote one halfword");
 }

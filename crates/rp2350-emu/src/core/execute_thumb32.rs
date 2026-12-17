@@ -897,6 +897,47 @@ impl CortexM33 {
             }
             return 2;
         }
+        // Armv8-M load-acquire / store-release exclusive (DDI0553, LDAEXB, LDAEXH, LDAEX, STLEXB,
+        // STLEXH, STLEX, T1): `1110 1000 110L Rn | Rt 1111 1 1 sz Rd`, with Rd = 1111 for the
+        // loads. The exclusive monitor as for LDREX/STREX (word-aligned block, ARMv8-M A3.4);
+        // the ordering, as for LDA/STL, needs nothing more on one core. Without this case they
+        // fall through to LDRD/STRD with Rt2 = PC and access a wrong address (a bus fault).
+        if hw0 & 0xFFE0 == 0xE8C0 && (hw1 >> 8) & 0xF == 0xF && (hw1 >> 6) & 0x3 == 0b11 {
+            let size = (hw1 >> 4) & 0x3;
+            let load = (hw0 >> 4) & 1 != 0;
+            let rn = (hw0 & 0xF) as usize;
+            let rt = ((hw1 >> 12) & 0xF) as usize;
+            let addr = self.regs.r[rn];
+            if load {
+                if hw1 & 0xF != 0xF {
+                    return self.thumb32_undefined(hw0, hw1, bus);
+                }
+                self.regs.r[rt] = match size {
+                    0 => self.bus_read8(addr, bus) as u32,
+                    1 => self.bus_read16(addr, bus) as u32,
+                    2 => self.bus_read32(addr, bus),
+                    _ => return self.thumb32_undefined(hw0, hw1, bus),
+                };
+                self.exclusive_address = Some(addr & !3);
+            } else {
+                let rd = (hw1 & 0xF) as usize;
+                if size == 3 {
+                    return self.thumb32_undefined(hw0, hw1, bus);
+                }
+                if self.exclusive_address == Some(addr & !3) {
+                    match size {
+                        0 => self.bus_write8(addr, self.regs.r[rt] as u8, bus),
+                        1 => self.bus_write16(addr, self.regs.r[rt] as u16, bus),
+                        _ => self.bus_write32(addr, self.regs.r[rt], bus),
+                    }
+                    self.regs.r[rd] = 0;
+                } else {
+                    self.regs.r[rd] = 1;
+                }
+                self.exclusive_address = None;
+            }
+            return 2;
+        }
         // (Falls through to LDRD/STRD for any other unrecognized pattern)
 
         // LDRD/STRD (immediate): default path

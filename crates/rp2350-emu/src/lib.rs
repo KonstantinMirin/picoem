@@ -325,10 +325,42 @@ impl Cores {
 /// snapshot (useful for pre-run harness setup) but the hot-path state
 /// lives inside `threaded`; callers must use [`Self::run_quantum`] /
 /// [`Self::run`] and should not inspect `cores` / `bus` mid-run.
+/// Where core 1 stands in the bootrom's launch sequence `0, 0, 1, vtor, sp, entry`
+/// (`Emulator::enable_core1_launch`).
+#[derive(Clone, Copy, Debug, Default)]
+struct Core1Launch {
+    /// Words of the sequence received in order so far.
+    seq: usize,
+    /// The vector table and stack pointer once received.
+    values: [u32; 2],
+}
+
+impl Core1Launch {
+    /// Take the next word; the vector table, stack pointer and entry once the sequence ends.
+    fn receive(&mut self, word: u32) -> Option<[u32; 3]> {
+        match self.seq {
+            0 | 1 => self.seq = if word == 0 { self.seq + 1 } else { 0 },
+            2 => self.seq = if word == 1 { 3 } else if word == 0 { 1 } else { 0 },
+            3 | 4 => {
+                self.values[self.seq - 3] = word;
+                self.seq += 1;
+            }
+            _ => {
+                self.seq = 0;
+                return Some([self.values[0], self.values[1], word]);
+            }
+        }
+        None
+    }
+}
+
 pub struct Emulator {
     pub cores: Cores,
     pub bus: Bus,
     pub clock: Clock,
+    /// The bootrom's core-1 launch protocol, emulated for a run without the bootrom
+    /// (`enable_core1_launch`): the words of the sequence received so far.
+    core1_launch: Option<Core1Launch>,
     /// Cycles advanced per call to [`Self::step`]. See
     /// [`DEFAULT_STEP_QUANTUM`]. Distinct from `Pacer::quantum_cycles`
     /// which drives wall-clock pacing.
@@ -690,6 +722,46 @@ impl Emulator {
         Ok(self.step_serial())
     }
 
+    /// Emulate the bootrom's core-1 launch protocol for a run without the bootrom (RP2350
+    /// datasheet 5.3, "Launching code on processor core 1"): while core 1 is halted, it echoes
+    /// every word core 0 sends it through the SIO FIFO and follows the sequence
+    /// `0, 0, 1, vector_table, stack_pointer, entry` (a word out of sequence restarts it, a 0
+    /// restarts it at its second word); after the entry it starts core 1 there, with VTOR and
+    /// MSP set, as the bootrom does. Off by default (the bootrom, when loaded, runs its own).
+    pub fn enable_core1_launch(&mut self) {
+        self.core1_launch = Some(Core1Launch::default());
+    }
+
+    /// One quantum's worth of core 1's launch protocol (`enable_core1_launch`).
+    fn service_core1_launch(&mut self) {
+        let Some(launch) = self.core1_launch.as_mut() else {
+            return;
+        };
+        let Cores::Arm(cs) = &mut self.cores else {
+            return;
+        };
+        if !cs[1].is_halted() {
+            return;
+        }
+        while let Some(word) = self.bus.sio.launch_take() {
+            self.bus.sio.launch_echo(word);
+            // As a FIFO write does: the event that wakes a receiver waiting in WFE.
+            if let Some(receiver) = self.bus.sio.pending_fifo_event.take() {
+                self.bus.atomics.set_event_flag(receiver);
+            }
+            if let Some([vtor, sp, entry]) = launch.receive(word) {
+                let core = &mut cs[1];
+                core.ppb.vtor = vtor;
+                core.regs.msp = sp;
+                core.regs.r[13] = sp;
+                core.regs.r[15] = entry & !1;
+                core.regs.xpsr |= 1 << 24; // Thumb
+                core.wake();
+                break;
+            }
+        }
+    }
+
     /// Serial-mode single-quantum step. Shared by [`Self::step`] and
     /// [`Self::run_quantum`] on the Serial path.
     fn step_serial(&mut self) -> u64 {
@@ -785,6 +857,7 @@ impl Emulator {
         if self.cores.is_riscv() {
             self.fan_out_riscv_irqs();
         }
+        self.service_core1_launch();
         self.wake_checks();
         self.clock.cycles
     }
@@ -1021,6 +1094,7 @@ impl Emulator {
             cores: seeded_cores,
             bus: seeded_bus,
             clock: seeded_clock,
+            core1_launch: None,
             step_quantum: self.step_quantum,
             execution_model: ExecutionModel::Serial,
             threaded: None,
@@ -1685,6 +1759,7 @@ impl EmulatorBuilder {
             cores,
             bus,
             clock: Clock { cycles: 0 },
+            core1_launch: None,
             step_quantum: self.step_quantum,
             execution_model: self.execution,
             #[cfg(all(

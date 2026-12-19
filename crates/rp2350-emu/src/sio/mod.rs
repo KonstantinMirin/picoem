@@ -436,6 +436,22 @@ impl Sio {
         }
     }
 
+    /// Core 1's side of the bootrom's launch protocol, for an emulator run without the bootrom
+    /// (`Emulator::enable_core1_launch`): the next word core 0 sent core 1, if any.
+    pub(crate) fn launch_take(&mut self) -> Option<u32> {
+        self.fifo_to_core1.pop()
+    }
+
+    /// Core 1's echo of a launch word, as the bootrom's wait loop sends it back: pushed to core
+    /// 0's RX queue, with the event that wakes a core 0 waiting in WFE.
+    pub(crate) fn launch_echo(&mut self, val: u32) {
+        if self.fifo_to_core0.push(val) {
+            self.pending_fifo_event = Some(0);
+        } else {
+            self.fifo_wof[1] = true;
+        }
+    }
+
     /// Read FIFO_RD: pop from THIS core's RX queue.
     fn fifo_rd(&mut self, core: usize) -> u32 {
         let rx_fifo = if core == 0 {

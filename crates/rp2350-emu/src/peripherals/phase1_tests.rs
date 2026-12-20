@@ -293,11 +293,13 @@ fn tick_peripherals_advances_timer0_after_ticks_enable() {
     let mut bus = Bus::new();
     let ticks_ctrl_t0 = TICKS_BASE + DOMAIN_TIMER0 as u32 * DOMAIN_STRIDE;
     bus.write32(ticks_ctrl_t0, CTRL_ENABLE, 0);
-    bus.tick_peripherals(120);
+    // clk_sys 150 MHz, clk_ref 12 MHz (post-bootrom), CYCLES 12: 1 µs is
+    // 12 clk_ref cycles, 150 of clk_sys.
+    bus.tick_peripherals(1500);
     assert_eq!(
         bus.read32(TIMER0_BASE + TIMERAWL_OFFSET, 0),
         10,
-        "120 sys_clks / 12 = 10 µs on TIMER0"
+        "1500 sys_clks at 150 MHz = 10 µs on TIMER0"
     );
 }
 
@@ -323,7 +325,7 @@ fn tick_peripherals_alarm_match_raises_irq_via_assert_shared() {
     bus.write32(ticks_ctrl_t0, CTRL_ENABLE, 0);
     bus.write32(TIMER0_BASE + INTE_OFFSET, 0x1, 0);
     bus.write32(TIMER0_BASE + ALARM0_OFFSET, 5, 0);
-    bus.tick_peripherals(60);
+    bus.tick_peripherals(5 * 150);
     let irq = crate::irq::IRQ_TIMER0_IRQ_0;
     assert_ne!(
         bus.atomics.irq_pending_load(0) & (1u64 << irq),
@@ -346,7 +348,7 @@ fn tick_peripherals_timer1_fires_on_its_own_irq_base() {
     bus.write32(ticks_ctrl_t1, CTRL_ENABLE, 0);
     bus.write32(TIMER1_BASE + INTE_OFFSET, 0x1, 0);
     bus.write32(TIMER1_BASE + ALARM0_OFFSET, 3, 0);
-    bus.tick_peripherals(36);
+    bus.tick_peripherals(3 * 150);
     let irq1 = crate::irq::IRQ_TIMER1_IRQ_0;
     assert_ne!(bus.atomics.irq_pending_load(0) & (1u64 << irq1), 0);
     let irq0 = crate::irq::IRQ_TIMER0_IRQ_0;
@@ -363,23 +365,21 @@ fn emulator_step_calls_tick_peripherals_each_iteration() {
     }
     let ticks_ctrl_t0 = TICKS_BASE + DOMAIN_TIMER0 as u32 * DOMAIN_STRIDE;
     emu.bus.write32(ticks_ctrl_t0, CTRL_ENABLE, 0);
-    // step_quantum default = 64 sys_clks. At CYCLES=12:
-    //   step 1: acc=0,  +64 → 64, 64/12 = 5 edges rem 4 → TIMER0 = 5
-    //   step 2: acc=4,  +64 → 68, 68/12 = 5 edges rem 8 → TIMER0 = 10
-    //   step 3: acc=8,  +64 → 72, 72/12 = 6 edges rem 0 → TIMER0 = 16
-    emu.step().unwrap();
-    assert_eq!(
-        emu.bus.read32(TIMER0_BASE + TIMERAWL_OFFSET, 0),
-        5,
-        "1 step × 64 sys_clks / 12 = 5 edges on TIMER0"
-    );
+    // step_quantum default = 64 sys_clks, 0.427 µs at 150 MHz: the third
+    // step passes 1 µs, the 75th (4800 sys_clks) lands on 32 µs exactly, with
+    // the remainders of both divisions carried.
+    let us = |emu: &mut Emulator| emu.bus.read32(TIMER0_BASE + TIMERAWL_OFFSET, 0);
     emu.step().unwrap();
     emu.step().unwrap();
-    assert_eq!(
-        emu.bus.read32(TIMER0_BASE + TIMERAWL_OFFSET, 0),
-        16,
-        "3 steps × 64 sys_clks / 12 = 16 edges (carrying remainders)"
-    );
+    assert_eq!(us(&mut emu), 0);
+    emu.step().unwrap();
+    assert_eq!(us(&mut emu), 1);
+    for _ in 3..74 {
+        emu.step().unwrap();
+    }
+    assert_eq!(us(&mut emu), 31);
+    emu.step().unwrap();
+    assert_eq!(us(&mut emu), 32);
 }
 
 // ----------------------------------------------------------------------------
@@ -406,8 +406,11 @@ fn ticks_cycles_change_preserves_timer_alarms() {
         "TICKS rate change must NOT disarm TIMER0 alarms (R1)"
     );
     // The alarm fires after enough ticks accumulate at the new cadence.
-    // At CYCLES=24, 100 µs needs 2400 sys_clks.
-    bus.tick_peripherals(3000);
+    // At CYCLES=24 a tick is 2 µs, so 100 of them need 200 µs: 30,000
+    // sys_clks.
+    bus.tick_peripherals(29_999);
+    assert_eq!(bus.read32(TIMER0_BASE + ARMED_OFFSET, 0) & 1, 1);
+    bus.tick_peripherals(1);
     assert_eq!(
         bus.read32(TIMER0_BASE + ARMED_OFFSET, 0) & 1,
         0,

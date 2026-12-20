@@ -20,9 +20,12 @@
 //! * `PROC1_INTEn` / `PROC1_INTFn` / `PROC1_INTSn` — ditto for proc1.
 //! * `DORMANT_WAKE_INTEn` / `DORMANT_WAKE_INTFn` / `DORMANT_WAKE_INTSn`.
 //!
-//! For V5 scope these are all plain-storage u32 arrays. No GPIO IRQ
-//! routing — firmware that reads them back sees the stored bits. When a
-//! scenario needs active GPIO IRQs, that's a later phase.
+//! `INTRn` follows the pins (datasheet §9.11.1, "Interrupts"): per pin,
+//! bits 0 and 1 are the levels (low, high), live; bits 2 and 3 are the
+//! edges (falling, rising), latched until written with 1. The emulator
+//! feeds it the pins once a quantum ([`IoBank0Regs::update_inputs`]), so
+//! an edge is seen within a quantum, and a pulse must span one.
+//! `PROCn_INTS` drives core n's `IO_IRQ_BANK0`, a level.
 
 use super::apply_alias_rmw;
 
@@ -66,6 +69,8 @@ const DORMANT_WAKE_INTS_OFFSET: u32 =
 
 /// Plain-storage IO_BANK0 register set.
 pub struct IoBank0Regs {
+    /// The pins as the interrupt logic last saw them, bit n = GPIO n.
+    pins: u64,
     /// CTRL per GPIO.
     ctrl: [u32; GPIO_COUNT],
     /// INTR / per-proc / dormant interrupt words. 6 groups × 9 sections
@@ -82,6 +87,7 @@ pub struct IoBank0Regs {
 impl IoBank0Regs {
     pub fn new() -> Self {
         Self {
+            pins: 0,
             ctrl: [0; GPIO_COUNT],
             intr: [0; INT_GROUP_COUNT],
             proc0_inte: [0; INT_GROUP_COUNT],
@@ -134,17 +140,53 @@ impl IoBank0Regs {
         None
     }
 
+    /// The pins' new levels: latch each change as an edge.
+    pub(crate) fn update_inputs(&mut self, pins: u64) {
+        let mut changed = pins ^ self.pins;
+        self.pins = pins;
+        while changed != 0 {
+            let n = changed.trailing_zeros() as usize;
+            changed &= changed - 1;
+            if n < GPIO_COUNT {
+                let edge = if pins >> n & 1 != 0 { 3 } else { 2 };
+                self.intr[n / 8] |= 1 << (4 * (n % 8) + edge);
+            }
+        }
+    }
+
+    /// INTR of a group: the latched edges and the live levels.
+    fn raw(&self, group: usize) -> u32 {
+        (0..8).fold(self.intr[group], |r, k| {
+            let high = (self.pins >> (8 * group + k) & 1) as u32;
+            r | (1 << high) << (4 * k)
+        })
+    }
+
+    /// Whether core `proc`'s `IO_IRQ_BANK0` line is high.
+    pub(crate) fn irq_level(&self, proc: usize) -> bool {
+        let (inte, intf) = match proc {
+            0 => (&self.proc0_inte, &self.proc0_intf),
+            _ => (&self.proc1_inte, &self.proc1_intf),
+        };
+        (0..INT_GROUP_COUNT).any(|g| inte[g] != 0 && (self.raw(g) | intf[g]) & inte[g] != 0)
+    }
+
+    /// The function a pin is switched to (`CTRL.FUNCSEL`).
+    pub(crate) fn funcsel(&self, gpio: usize) -> u32 {
+        self.ctrl[gpio] & 0x1F
+    }
+
     /// Derive PROCn_INTS = (INTR | PROCn_INTF) & PROCn_INTE per group.
     fn proc_ints(&self, proc: usize, group: usize) -> u32 {
         let (inte, intf) = match proc {
             0 => (self.proc0_inte[group], self.proc0_intf[group]),
             _ => (self.proc1_inte[group], self.proc1_intf[group]),
         };
-        (self.intr[group] | intf) & inte
+        (self.raw(group) | intf) & inte
     }
 
     fn dormant_wake_ints(&self, group: usize) -> u32 {
-        (self.intr[group] | self.dormant_wake_intf[group]) & self.dormant_wake_inte[group]
+        (self.raw(group) | self.dormant_wake_intf[group]) & self.dormant_wake_inte[group]
     }
 
     pub fn read32(&mut self, offset: u32) -> u32 {
@@ -157,7 +199,7 @@ impl IoBank0Regs {
         }
         if let Some((section, group)) = Self::decode_int_offset(offset) {
             return match section {
-                0 => self.intr[group],
+                0 => self.raw(group),
                 1 => self.proc0_inte[group],
                 2 => self.proc0_intf[group],
                 3 => self.proc_ints(0, group),
@@ -189,15 +231,9 @@ impl IoBank0Regs {
         if let Some((section, group)) = Self::decode_int_offset(offset) {
             match section {
                 0 => {
-                    // INTR is nominally W1C on the "edge" bits (0,1,4,5)
-                    // per datasheet §9.11.2.6. Plain storage in V5: we
-                    // accept writes as alias-applied storage updates so
-                    // firmware round-trip works; the per-bit W1C
-                    // semantics are a future enhancement once a scenario
-                    // depends on it.
-                    let mut stored = self.intr[group];
-                    apply_alias_rmw(&mut stored, value, alias);
-                    self.intr[group] = stored;
+                    // W1C on the edges; the levels follow the pins.
+                    const EDGES: u32 = 0xCCCC_CCCC;
+                    self.intr[group] &= !(value & EDGES);
                 }
                 1 => {
                     let mut stored = self.proc0_inte[group];
@@ -320,12 +356,32 @@ mod tests {
     #[test]
     fn proc0_ints_is_derived_read_only() {
         let mut b = IoBank0Regs::new();
-        b.write32(INTR_OFFSET, 0xF0, 0);
+        // GPIO 1 up and down again: both its edges latched.
+        b.update_inputs(0b10);
+        b.update_inputs(0);
         b.write32(PROC0_INTE_OFFSET, 0xC0, 0);
         // INTS = (INTR | INTF) & INTE = 0xC0.
         assert_eq!(b.read32(PROC0_INTS_OFFSET), 0xC0);
         // Write to INTS is ignored.
         b.write32(PROC0_INTS_OFFSET, 0xFFFF_FFFF, 0);
         assert_eq!(b.read32(PROC0_INTS_OFFSET), 0xC0);
+    }
+
+    #[test]
+    fn intr_latches_edges_until_w1c_and_follows_levels() {
+        let mut b = IoBank0Regs::new();
+        // GPIO 9 is group 1, bits 7:4. Low at reset: LEVEL_LOW only.
+        assert_eq!(b.read32(INTR_OFFSET + 4) >> 4 & 0xF, 0b0001);
+        b.update_inputs(1 << 9);
+        assert_eq!(b.read32(INTR_OFFSET + 4) >> 4 & 0xF, 0b1010);
+        // W1C takes the edge, not the level.
+        b.write32(INTR_OFFSET + 4, 0xF0, 0);
+        assert_eq!(b.read32(INTR_OFFSET + 4) >> 4 & 0xF, 0b0010);
+        b.update_inputs(0);
+        assert_eq!(b.read32(INTR_OFFSET + 4) >> 4 & 0xF, 0b0101);
+        // Each core's line follows its own enables.
+        assert!(!b.irq_level(0));
+        b.write32(PROC1_INTE_OFFSET + 4, 0x40, 0);
+        assert!(!b.irq_level(0) && b.irq_level(1));
     }
 }

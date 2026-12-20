@@ -1,7 +1,14 @@
-//! RP2350 USB controller — register-surface stub (Component 1 of the
-//! V5 USB+HSTX+Bootrom HLD).
+//! RP2350 USB controller, device mode.
 //!
-//! No protocol, no host/device enumeration. Goal is "pico-sdk firmware
+//! With a host attached ([`super::usb_host::UsbHost`],
+//! `Emulator::attach_usb_host`) the controller carries packets: the setup
+//! packet and `SIE_STATUS.SETUP_REC`, the endpoint buffers and their
+//! `AVAILABLE` / `FULL` / `PID` handshake, `BUFF_STATUS`, bus reset, and
+//! `USBCTRL_IRQ` as a level (datasheet §12.7.3). Single-buffered endpoints
+//! only. Without a host it is the register-surface stub described below
+//! (Component 1 of the V5 USB+HSTX+Bootrom HLD).
+//!
+//! The stub: no protocol, no host/device enumeration. Goal is "pico-sdk firmware
 //! that touches USB init runs through it without faulting." Anything
 //! that polls live USB status (BUS_RESET, line state) is out of scope
 //! and parks where the firmware would park on real silicon with no
@@ -76,8 +83,54 @@ const INTE: u32 = 0x090;
 const INTF: u32 = 0x094;
 const INTS: u32 = 0x098;
 
-/// USB controller — register-surface stub. See module docs.
+// SIE_CTRL, SIE_STATUS and INTR bits (datasheet §12.7.5).
+const PULLUP_EN: u32 = 1 << 16;
+const EP0_INT_1BUF: u32 = 1 << 29;
+const STATUS_SETUP_REC: u32 = 1 << 17;
+const STATUS_BUS_RESET: u32 = 1 << 19;
+const STATUS_DATA_SEQ_ERROR: u32 = 1 << 31;
+const INTR_BUFF_STATUS: u32 = 1 << 4;
+const INTR_ERROR_DATA_SEQ: u32 = 1 << 5;
+const INTR_BUS_RESET: u32 = 1 << 12;
+const INTR_SETUP_REQ: u32 = 1 << 16;
+const CONTROLLER_EN: u32 = 1 << 0;
+// Buffer control, buffer 0 (datasheet §12.7.4.1), and endpoint control.
+const LENGTH: u32 = 0x3FF;
+const AVAILABLE: u32 = 1 << 10;
+const STALL: u32 = 1 << 11;
+const PID: u32 = 1 << 13;
+const FULL: u32 = 1 << 15;
+const EP_ENABLE: u32 = 1 << 31;
+const EP_INT_PER_BUFF: u32 = 1 << 29;
+/// Endpoint 0's fixed buffer, both directions.
+const EP0_BUFFER: u32 = 0x100;
+
+/// What a device answers an IN token with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum InReply {
+    Nak,
+    Stall,
+    /// `pid`: DATA1 (true) or DATA0.
+    Data {
+        pid: bool,
+        bytes: Vec<u8>,
+    },
+}
+
+/// What a device answers an OUT packet with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OutReply {
+    Nak,
+    Stall,
+    Ack,
+}
+
+/// USB controller. See module docs.
 pub struct UsbCtrl {
+    /// The host on the cable, if one is attached.
+    host: Option<Box<super::usb_host::UsbHost>>,
+    sie_status: u32,
+    buff_status: u32,
     addr_endp: u32,
     int_ep_ctrl: u32,
     main_ctrl: u32,
@@ -108,6 +161,9 @@ impl UsbCtrl {
     /// Construct a fresh USB controller in post-reset state.
     pub fn new() -> Self {
         Self {
+            host: None,
+            sie_status: 0,
+            buff_status: 0,
             addr_endp: 0,
             int_ep_ctrl: 0,
             main_ctrl: 0,
@@ -136,6 +192,8 @@ impl UsbCtrl {
     /// `0x000..0x180` DPRAM buffer-control window. The `0x180..0x1000`
     /// data region is left as last-written (V5 HLD §Component 1).
     pub fn reset(&mut self) {
+        self.sie_status = 0;
+        self.buff_status = 0;
         self.addr_endp = 0;
         self.int_ep_ctrl = 0;
         self.main_ctrl = 0;
@@ -175,12 +233,10 @@ impl UsbCtrl {
             // ever generated, returning 0 is the steady-state value.
             SOF_RD => 0,
             SIE_CTRL => self.sie_ctrl,
-            // SIE_STATUS: static "no device". Every observable bit
-            // (VBUS_DETECTED, CONNECTED, SUSPENDED, RESUME, BUS_RESET,
-            // TRANS_COMPLETE, …) reads 0.
-            SIE_STATUS => 0,
+            // Only a host sets these; without one, the static "no device".
+            SIE_STATUS => self.sie_status,
             INT_EP_STALL_ARM => self.int_ep_stall_arm,
-            BUFF_STATUS => 0,
+            BUFF_STATUS => self.buff_status,
             BUFF_CPU_SHOULD_HANDLE => self.buff_cpu_should_handle,
             EP_ABORT => self.ep_abort,
             EP_ABORT_DONE => self.ep_abort_done,
@@ -193,8 +249,8 @@ impl UsbCtrl {
             USBPHY_DIRECT_OVERRIDE => self.usbphy_direct_override,
             USBPHY_TRIM => self.usbphy_trim,
             LINESTATE_TUNING => self.linestate_tuning,
-            // INTR / INTS: stub never raises — both read 0 always.
-            INTR | INTS => 0,
+            INTR => self.intr(),
+            INTS => self.ints(),
             INTE => self.inte,
             INTF => self.intf,
             _ => 0,
@@ -215,12 +271,11 @@ impl UsbCtrl {
             // SOF_RD is read-only on silicon.
             SOF_RD => {}
             SIE_CTRL => super::apply_alias_rmw(&mut self.sie_ctrl, value, alias),
-            // SIE_STATUS is W1C on real silicon; stub holds it at 0 so
-            // any write — W1C or not — is a no-op.
-            SIE_STATUS => {}
+            // W1C.
+            SIE_STATUS => self.sie_status &= !value,
             INT_EP_STALL_ARM => super::apply_alias_rmw(&mut self.int_ep_stall_arm, value, alias),
-            // BUFF_STATUS is W1C in silicon; stub holds at 0.
-            BUFF_STATUS => {}
+            // W1C.
+            BUFF_STATUS => self.buff_status &= !value,
             BUFF_CPU_SHOULD_HANDLE => {
                 super::apply_alias_rmw(&mut self.buff_cpu_should_handle, value, alias)
             }
@@ -245,6 +300,148 @@ impl UsbCtrl {
             INTF => super::apply_alias_rmw(&mut self.intf, value, alias),
             _ => {}
         }
+    }
+
+    /// INTR: each bit follows its source in `SIE_STATUS` or `BUFF_STATUS`.
+    fn intr(&self) -> u32 {
+        let on = |set: bool, bit: u32| if set { bit } else { 0 };
+        on(self.buff_status != 0, INTR_BUFF_STATUS)
+            | on(
+                self.sie_status & STATUS_DATA_SEQ_ERROR != 0,
+                INTR_ERROR_DATA_SEQ,
+            )
+            | on(self.sie_status & STATUS_BUS_RESET != 0, INTR_BUS_RESET)
+            | on(self.sie_status & STATUS_SETUP_REC != 0, INTR_SETUP_REQ)
+    }
+
+    fn ints(&self) -> u32 {
+        (self.intr() | self.intf) & self.inte
+    }
+
+    /// Whether the `USBCTRL_IRQ` line is high. Only a host raises it: the
+    /// stub's contract is that it never does.
+    pub(crate) fn irq_level(&self) -> bool {
+        self.host.is_some() && self.ints() != 0
+    }
+
+    pub(crate) fn attach_host(&mut self) {
+        self.host = Some(Box::default());
+    }
+
+    pub(crate) fn host_mut(&mut self) -> Option<&mut super::usb_host::UsbHost> {
+        self.host.as_deref_mut()
+    }
+
+    pub(crate) fn tick(&mut self, cycles: u32, sys_hz: u64) {
+        if let Some(mut host) = self.host.take() {
+            host.tick(self, cycles, sys_hz);
+            self.host = Some(host);
+        }
+    }
+
+    /// The device shows itself: controller on, pull-up on D+.
+    pub(super) fn attached(&self) -> bool {
+        self.main_ctrl & CONTROLLER_EN != 0 && self.sie_ctrl & PULLUP_EN != 0
+    }
+
+    pub(super) fn bus_reset(&mut self) {
+        self.sie_status |= STATUS_BUS_RESET;
+    }
+
+    fn answers(&self, address: u8) -> bool {
+        self.attached() && self.addr_endp & 0x7F == u32::from(address)
+    }
+
+    /// Endpoint `ep`'s buffer address, its completion interrupt, and whether
+    /// it is enabled (endpoint 0 always is).
+    fn endpoint(&self, ep: u8, out: bool) -> (u32, bool, bool) {
+        if ep == 0 {
+            return (EP0_BUFFER, self.sie_ctrl & EP0_INT_1BUF != 0, true);
+        }
+        let at = 8 * u32::from(ep) + if out { 4 } else { 0 };
+        let control = self.read_dpram(at, 4);
+        (
+            control & 0xFC0,
+            control & EP_INT_PER_BUFF != 0,
+            control & EP_ENABLE != 0,
+        )
+    }
+
+    fn buffer_control(ep: u8, out: bool) -> u32 {
+        0x80 + 8 * u32::from(ep) + if out { 4 } else { 0 }
+    }
+
+    /// EP0 stalls only when armed (datasheet, EP_STALL_ARM).
+    fn stalls(&self, ep: u8, out: bool, control: u32) -> bool {
+        control & STALL != 0 && (ep != 0 || self.ep_stall_arm >> u32::from(out) & 1 != 0)
+    }
+
+    /// The buffer is the CPU's again.
+    fn complete(&mut self, ep: u8, out: bool, control: u32, interrupt: bool) {
+        self.write_dpram(Self::buffer_control(ep, out), control, 4);
+        if interrupt {
+            self.buff_status |= 1 << (2 * u32::from(ep) + u32::from(out));
+        }
+    }
+
+    /// A SETUP packet; false if the device doesn't answer to `address`.
+    pub(super) fn setup(&mut self, address: u8, packet: [u8; 8]) -> bool {
+        if !self.answers(address) {
+            return false;
+        }
+        self.dpram[..8].copy_from_slice(&packet);
+        self.ep_stall_arm = 0;
+        self.sie_status |= STATUS_SETUP_REC;
+        true
+    }
+
+    /// An IN token to `ep`, the packet acknowledged.
+    pub(super) fn take_in(&mut self, address: u8, ep: u8) -> InReply {
+        let (buffer, interrupt, enabled) = self.endpoint(ep, false);
+        let control = self.read_dpram(Self::buffer_control(ep, false), 4);
+        if !self.answers(address) || !enabled {
+            return InReply::Nak;
+        }
+        if self.stalls(ep, false, control) {
+            return InReply::Stall;
+        }
+        if control & (AVAILABLE | FULL) != AVAILABLE | FULL {
+            return InReply::Nak;
+        }
+        let bytes = (0..(control & LENGTH).min(64))
+            .map(|i| self.read_dpram(buffer + i, 1) as u8)
+            .collect();
+        self.complete(ep, false, control & !(AVAILABLE | FULL), interrupt);
+        InReply::Data {
+            pid: control & PID != 0,
+            bytes,
+        }
+    }
+
+    /// An OUT packet to `ep` with toggle `pid`.
+    pub(super) fn put_out(&mut self, address: u8, ep: u8, pid: bool, bytes: &[u8]) -> OutReply {
+        let (buffer, interrupt, enabled) = self.endpoint(ep, true);
+        let control = self.read_dpram(Self::buffer_control(ep, true), 4);
+        if !self.answers(address) || !enabled {
+            return OutReply::Nak;
+        }
+        if self.stalls(ep, true, control) {
+            return OutReply::Stall;
+        }
+        if control & AVAILABLE == 0 {
+            return OutReply::Nak;
+        }
+        if (control & PID != 0) != pid {
+            // Acknowledged as a repeat, dropped, and flagged.
+            self.sie_status |= STATUS_DATA_SEQ_ERROR;
+            return OutReply::Ack;
+        }
+        for (i, &b) in bytes.iter().enumerate() {
+            self.write_dpram(buffer + i as u32, u32::from(b), 1);
+        }
+        let control = control & !(AVAILABLE | LENGTH) | FULL | bytes.len() as u32;
+        self.complete(ep, true, control, interrupt);
+        OutReply::Ack
     }
 
     /// Read 1, 2, or 4 bytes from DPRAM at byte `offset`. Returns the

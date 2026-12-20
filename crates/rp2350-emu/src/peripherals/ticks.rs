@@ -24,7 +24,10 @@
 //!
 //! # Tick semantics
 //!
-//! Per `sys_clk` cycle, each enabled domain accumulates `1` sys_clk.
+//! Per `clk_ref` cycle, each enabled domain accumulates `1` (datasheet
+//! §8.5: the generators run from `clk_ref`, so `CYCLES` is its frequency in
+//! MHz for a 1 µs tick; pico-sdk and embassy-rp both program it so).
+//! [`TicksRegs::advance_sys`] turns elapsed `clk_sys` into `clk_ref` cycles.
 //! When the accumulator reaches `CYCLES` the divider emits one tick
 //! edge and the accumulator drops back by `CYCLES`. A write of
 //! `CYCLES = 0` **halts** the domain — no edges ever fire until a
@@ -144,6 +147,8 @@ impl Domain {
 /// TICKS register storage — six independent domains.
 pub struct TicksRegs {
     pub domains: [Domain; DOMAIN_COUNT],
+    /// `clk_ref` cycles owed, in units of 1 / `clk_sys` frequency.
+    ref_phase: u64,
 }
 
 impl TicksRegs {
@@ -153,6 +158,7 @@ impl TicksRegs {
     pub fn new_hardware_reset() -> Self {
         Self {
             domains: [Domain::default(); DOMAIN_COUNT],
+            ref_phase: 0,
         }
     }
 
@@ -175,7 +181,19 @@ impl TicksRegs {
         *self = Self::post_bootrom();
     }
 
-    /// Advance every enabled domain by `cycles` sys_clk ticks. Per
+    /// Advance by `sys_clks` cycles of a `clk_sys` at `sys_hz`, with
+    /// `clk_ref` at `ref_hz`.
+    pub fn advance_sys(&mut self, sys_clks: u32, ref_hz: u32, sys_hz: u32) {
+        if ref_hz == sys_hz || sys_hz == 0 {
+            return self.advance_all(sys_clks);
+        }
+        self.ref_phase += u64::from(sys_clks) * u64::from(ref_hz);
+        let cycles = self.ref_phase / u64::from(sys_hz);
+        self.ref_phase %= u64::from(sys_hz);
+        self.advance_all(cycles as u32);
+    }
+
+    /// Advance every enabled domain by `cycles` `clk_ref` cycles. Per
     /// HLD V5 §5.5 the tick runs every cycle unconditionally (no
     /// fast-path gate in V5).
     pub fn advance_all(&mut self, cycles: u32) {

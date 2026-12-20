@@ -143,7 +143,21 @@ impl Default for PwmSlice {
     }
 }
 
+/// A write of a slice's `CC`, as [`crate::Emulator::take_pwm_writes`] hands it out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PwmWrite {
+    pub slice: usize,
+    /// `CC` after the write: channel A in the low half, B in the high.
+    pub cc: u32,
+    pub top: u16,
+    /// Counter advances until the slice next wraps, where the double-buffered
+    /// `CC` takes effect (datasheet §12.5.2); 0 on a stopped slice.
+    pub until_wrap: u32,
+}
+
 pub struct PwmRegs {
+    /// Every `CC` write since the last take, while asked for.
+    log: Option<Vec<PwmWrite>>,
     slices: [PwmSlice; PWM_SLICE_COUNT],
     intr: u16,
     inte: u16,
@@ -164,6 +178,7 @@ pub struct PwmRegs {
 impl PwmRegs {
     pub fn new(nvic_irq_wrap0: u32, nvic_irq_wrap1: u32) -> Self {
         Self {
+            log: None,
             slices: [PwmSlice::new(); PWM_SLICE_COUNT],
             intr: 0,
             inte: 0,
@@ -202,7 +217,21 @@ impl PwmRegs {
 
     pub fn reset(&mut self) {
         let (i0, i1) = (self.nvic_irq_wrap0, self.nvic_irq_wrap1);
+        let log = self.log.take();
         *self = Self::new(i0, i1);
+        self.log = log;
+    }
+
+    pub(crate) fn slice(&self, slice: usize) -> PwmSlice {
+        self.slices[slice]
+    }
+
+    pub(crate) fn log_writes(&mut self, on: bool) {
+        self.log = on.then(Vec::new);
+    }
+
+    pub(crate) fn take_writes(&mut self) -> Vec<PwmWrite> {
+        self.log.as_mut().map_or_else(Vec::new, std::mem::take)
     }
 
     pub fn is_idle(&self) -> bool {
@@ -308,6 +337,19 @@ impl PwmRegs {
                     let mut stored = self.slices[slice].cc;
                     apply_alias_rmw(&mut stored, value, alias);
                     self.slices[slice].cc = stored;
+                    let s = self.slices[slice];
+                    if let Some(log) = &mut self.log {
+                        log.push(PwmWrite {
+                            slice,
+                            cc: stored,
+                            top: s.top,
+                            until_wrap: if s.csr & CSR_EN == 0 {
+                                0
+                            } else {
+                                (s.top as u32 + 1).saturating_sub(s.ctr as u32)
+                            },
+                        });
+                    }
                 }
                 SLICE_TOP => {
                     let mut stored = self.slices[slice].top as u32;

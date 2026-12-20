@@ -119,6 +119,9 @@ pub struct AdcRegs {
     conversion_remaining: Option<u32>,
     conversion_counter: u32,
     nvic_irq: u32,
+    /// The host's input per channel, in counts; None: the deterministic
+    /// stand-in. The outside world, so a reset keeps it.
+    inputs: [Option<u16>; 16],
 }
 
 impl AdcRegs {
@@ -138,12 +141,20 @@ impl AdcRegs {
             conversion_remaining: None,
             conversion_counter: 0,
             nvic_irq,
+            inputs: [None; 16],
         }
     }
 
     pub fn reset(&mut self) {
-        let irq = self.nvic_irq;
-        *self = Self::new(irq);
+        let inputs = self.inputs;
+        *self = Self::new(self.nvic_irq);
+        self.inputs = inputs;
+    }
+
+    /// What channel `channel` converts to from now on (12 bits), or None
+    /// for the stand-in.
+    pub(crate) fn set_input(&mut self, channel: usize, counts: Option<u16>) {
+        self.inputs[channel] = counts.map(|c| c.min(0xFFF));
     }
 
     pub fn fifo_len(&self) -> usize {
@@ -206,6 +217,9 @@ impl AdcRegs {
     /// `ERR[15]:AINSEL[14:12]:RESULT[11:0]`.
     #[inline]
     fn make_sample(&self, channel: u32) -> u16 {
+        if let Some(counts) = self.inputs[(channel & 0xF) as usize] {
+            return counts;
+        }
         let payload = ((channel & 0xF) << 8) | (self.conversion_counter & 0xFF);
         (payload & 0xFFF) as u16
     }

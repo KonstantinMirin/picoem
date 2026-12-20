@@ -340,7 +340,15 @@ impl Core1Launch {
     fn receive(&mut self, word: u32) -> Option<[u32; 3]> {
         match self.seq {
             0 | 1 => self.seq = if word == 0 { self.seq + 1 } else { 0 },
-            2 => self.seq = if word == 1 { 3 } else if word == 0 { 1 } else { 0 },
+            2 => {
+                self.seq = if word == 1 {
+                    3
+                } else if word == 0 {
+                    1
+                } else {
+                    0
+                }
+            }
             3 | 4 => {
                 self.values[self.seq - 3] = word;
                 self.seq += 1;
@@ -1160,6 +1168,10 @@ impl Emulator {
         }
         self.route_pio_irqs();
         self.update_gpio();
+        let pins = (u64::from(self.bus.gpio_in.load(Ordering::Relaxed))
+            | u64::from(self.bus.gpio_in_hi.load(Ordering::Relaxed)) << 32)
+            & self.bus.pads_bank0.input_mask();
+        self.bus.io_bank0.update_inputs(pins);
         // Bus peripherals (TICKS + TIMER0/1 + RISC-V MTIME).
         // HLD V5 §5.3 / §5.5: tick runs every quantum unconditionally,
         // no fast-path gate in V5. MTIME ticks are drained from
@@ -1168,6 +1180,9 @@ impl Emulator {
         // Drains alarm-match IRQs into both cores' NVIC pending masks
         // via `assert_irq_shared`.
         self.bus.tick_peripherals(cycles);
+        let sys_hz = u64::from(self.bus.clock_tree.sys_clk_hz);
+        self.bus.usbctrl.tick(cycles, sys_hz);
+        self.route_level_irqs();
     }
 
     /// Route PIO IRQ flags to the NVIC via INT0_INTE / INT1_INTE masks.
@@ -1253,6 +1268,120 @@ impl Emulator {
                 }
             }
         }
+    }
+
+    /// Pend the level interrupts: GPIO (one line per core) and USB. A high
+    /// line pends its interrupt unless the core is already in that handler;
+    /// one still high when the handler returns pends it again, as the NVIC
+    /// does (Armv8-M ARM B3.12, "level-sensitive interrupts").
+    fn route_level_irqs(&mut self) {
+        let Cores::Arm(cs) = &self.cores else {
+            return;
+        };
+        let usb = self.bus.usbctrl.irq_level();
+        for (core, c) in cs.iter().enumerate() {
+            for (irq, high) in [
+                (irq::IRQ_IO_IRQ_BANK0, self.bus.io_bank0.irq_level(core)),
+                (irq::IRQ_USBCTRL_IRQ, usb),
+            ] {
+                let active =
+                    c.ppb.nvic_iabr[(irq / 32) as usize].load(Ordering::Relaxed) >> (irq % 32) & 1;
+                if high && active == 0 {
+                    self.bus.atomics.assert_irq(core, irq);
+                }
+            }
+        }
+    }
+
+    /// Stop core `core` just before it executes the instruction at `address`,
+    /// each time it gets there: [`Self::step`] returns with
+    /// [`Self::at_breakpoint`] true and the registers and memory as the
+    /// instruction will find them, and the next `step` goes on. Emulated time
+    /// is unchanged by a stop. Serial execution, Arm cores.
+    pub fn set_breakpoint(&mut self, core: usize, address: Option<u32>) {
+        let c = self.core_mut(core);
+        c.breakpoint = address.map(|a| a & !1);
+        c.at_breakpoint = false;
+    }
+
+    /// Whether core `core` stopped at its breakpoint in the last step.
+    pub fn at_breakpoint(&self, core: usize) -> bool {
+        self.core(core).at_breakpoint
+    }
+
+    /// Drive GPIO `pin` from outside (`Some(level)`) or let go of it
+    /// (`None`). The change is seen at the next quantum, and raises the
+    /// pin's edge interrupt if firmware enabled it; a pulse must span at
+    /// least one quantum. Serial execution only.
+    pub fn drive_gpio(&mut self, pin: u8, level: Option<bool>) {
+        self.assert_not_placeholder();
+        assert!(pin < 48, "GPIO {pin} does not exist (0 to 47)");
+        let bit = 1u32 << (pin % 32);
+        let (mask, value) = if pin < 32 {
+            (&mut self.bus.gpio_external_mask, &self.bus.gpio_external_in)
+        } else {
+            (
+                &mut self.bus.gpio_external_mask_hi,
+                &self.bus.gpio_external_in_hi,
+            )
+        };
+        *mask = if level.is_some() {
+            *mask | bit
+        } else {
+            *mask & !bit
+        };
+        if level == Some(true) {
+            value.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            value.fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+
+    /// What ADC `channel` converts to from now on, in counts (12 bits), or
+    /// `None` for the built-in stand-in. Survives a reset.
+    pub fn set_adc_input(&mut self, channel: usize, counts: Option<u16>) {
+        self.bus.adc.set_input(channel, counts);
+    }
+
+    /// Keep every write of a PWM slice's `CC` for [`Self::take_pwm_writes`].
+    pub fn log_pwm_writes(&mut self, on: bool) {
+        self.bus.pwm.log_writes(on);
+    }
+
+    /// The `CC` writes since the last call, in order
+    /// ([`Self::log_pwm_writes`]).
+    pub fn take_pwm_writes(&mut self) -> Vec<peripherals::pwm::PwmWrite> {
+        self.bus.pwm.take_writes()
+    }
+
+    /// The fraction of a PWM period GPIO `pin` is high, as its slice stands
+    /// now: `None` unless the pin is switched to PWM (`FUNCSEL` 4) and its
+    /// slice runs. Slice and channel by datasheet §12.5.1's table.
+    pub fn pwm_pin(&self, pin: u8) -> Option<f64> {
+        let n = usize::from(pin);
+        if self.bus.io_bank0.funcsel(n) != 4 {
+            return None;
+        }
+        let slice = self
+            .bus
+            .pwm
+            .slice(if n < 32 { n / 2 % 8 } else { 8 + n / 2 % 4 });
+        if slice.csr & 1 == 0 {
+            return None;
+        }
+        let compare = slice.cc >> (16 * (n % 2)) & 0xFFFF;
+        Some((f64::from(compare) / (f64::from(slice.top) + 1.0)).min(1.0))
+    }
+
+    /// Plug a computer into the USB port: a host that enumerates a CDC
+    /// serial device and opens its port ([`peripherals::usb_host`]).
+    pub fn attach_usb_host(&mut self) {
+        self.bus.usbctrl.attach_host();
+    }
+
+    /// The attached host, for its state and the bytes both ways.
+    pub fn usb_host(&mut self) -> Option<&mut peripherals::usb_host::UsbHost> {
+        self.bus.usbctrl.host_mut()
     }
 
     /// Merge SIO and PIO GPIO outputs into bus.gpio_in.
@@ -1569,6 +1698,15 @@ fn step_pair_arm(cs: &mut [CortexM33; 2], bus: &mut Bus, target: u64) {
             && !cs[core_id].is_wfe_waiting()
             && cs[core_id].cycles < target
         {
+            if cs[core_id].breakpoint == Some(cs[core_id].regs.r[15]) {
+                // The cycles left of this quantum stay owed: the core makes
+                // them up in the next, so stopping costs no emulated time.
+                if !cs[core_id].at_breakpoint {
+                    cs[core_id].at_breakpoint = true;
+                    break;
+                }
+                cs[core_id].at_breakpoint = false;
+            }
             // Publish the core's cycle count into its PPB before each
             // instruction so DWT_CYCCNT reads/writes land on a fresh
             // value. Staleness is bounded by one instruction.

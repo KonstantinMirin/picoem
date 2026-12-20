@@ -39,6 +39,7 @@ pub mod timer;
 pub mod trng;
 pub mod uart;
 pub mod usb;
+pub mod usb_host;
 pub mod watchdog;
 
 #[cfg(test)]

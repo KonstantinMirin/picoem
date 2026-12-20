@@ -356,6 +356,11 @@ pub struct CortexM33 {
     /// `decode_execute`. Terminate-only contract — never cleared by the
     /// core itself.
     pub bootrom_hook_fired: bool,
+    /// Stop before executing the instruction at this address
+    /// (`Emulator::set_breakpoint`).
+    pub(crate) breakpoint: Option<u32>,
+    /// Stopped at `breakpoint`; the next quantum executes it and goes on.
+    pub(crate) at_breakpoint: bool,
 }
 
 impl CortexM33 {
@@ -393,6 +398,8 @@ impl CortexM33 {
             bootrom_reboot_hook_pc_s: None,
             bootrom_reboot_hook_pc_ns: None,
             bootrom_hook_fired: false,
+            breakpoint: None,
+            at_breakpoint: false,
         }
     }
 

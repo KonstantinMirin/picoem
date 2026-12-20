@@ -48,6 +48,18 @@ impl PadsBank0Regs {
         *self = Self::new();
     }
 
+    /// The pads whose input buffer passes the pin on: `IE` set and `ISO`
+    /// clear (datasheet §9.11.3), bit n = GPIO n.
+    pub(crate) fn input_mask(&self) -> u64 {
+        const IE: u32 = 1 << 6;
+        const ISO: u32 = 1 << 8;
+        self.pads
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| *p & (IE | ISO) == IE)
+            .fold(0, |m, (n, _)| m | 1 << n)
+    }
+
     /// Decode an offset to a pad index, or `None` for VSEL / OOB.
     fn pad_index(offset: u32) -> Option<usize> {
         if !(GPIO_PAD_START..GPIO_PAD_END).contains(&offset) {

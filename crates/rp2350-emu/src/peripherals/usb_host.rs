@@ -1,0 +1,403 @@
+//! A minimal full-speed USB host for a CDC-ACM (serial) device, on the other
+//! end of [`super::usb::UsbCtrl`]'s cable.
+//!
+//! It does what a computer does to open a serial port: debounce the attach,
+//! reset the bus, read the descriptors, set the address and configuration,
+//! set the line coding and raise DTR; then it moves bytes over the two bulk
+//! endpoints the configuration descriptor names. Every packet goes through
+//! the controller's endpoint buffers with its DATA0/DATA1 toggle checked on
+//! both sides, so a device that mishandles them loses data here as it would
+//! on a cable.
+//!
+//! One transaction is tried per 50 µs slot (a 64-byte bulk packet takes about
+//! that at 12 Mbit/s). A NAK is retried in a later slot.
+//!
+//! Not modelled: SOF, suspend and resume, low-speed, hubs, isochronous and
+//! interrupt endpoints (the CDC notification endpoint is never polled), and
+//! transmission errors.
+
+use std::collections::VecDeque;
+
+use super::usb::{InReply, OutReply, UsbCtrl};
+
+const US_PER_SLOT: u64 = 50;
+/// Attach debounce (USB 2.0 §7.1.7.3, TATTDB), reset (§7.1.7.5, TDRSTR) and
+/// reset recovery (TRSTRCY), and the address change's recovery (§9.2.6.3).
+const DEBOUNCE_US: u64 = 100_000;
+const RESET_US: u64 = 10_000;
+const RECOVERY_US: u64 = 10_000;
+const SET_ADDRESS_US: u64 = 2_000;
+/// A device must finish a request in 5 s (USB 2.0 §9.2.6.1).
+const REQUEST_US: u64 = 5_000_000;
+
+const ADDRESS: u8 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Request {
+    DeviceDescriptor,
+    SetAddress,
+    ConfigurationHead,
+    Configuration,
+    SetConfiguration,
+    LineCoding,
+    ControlLines,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+    Setup,
+    Data,
+    Status,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// No pull-up on D+.
+    Detached,
+    Debounce {
+        until: u64,
+    },
+    Reset {
+        until: u64,
+    },
+    Request {
+        request: Request,
+        stage: Stage,
+        not_before: u64,
+        deadline: u64,
+    },
+    Configured,
+    Failed,
+}
+
+/// The host's end of the cable. See the module docs.
+pub struct UsbHost {
+    cycles: u64,
+    next_slot: u64,
+    state: State,
+    /// The address the host talks to: 0 until SET_ADDRESS completes.
+    address: u8,
+    toggle: bool,
+    data: Vec<u8>,
+    configuration_len: u16,
+    configuration_value: u8,
+    comm_interface: u8,
+    bulk_in: u8,
+    bulk_out: u8,
+    in_toggle: bool,
+    out_toggle: bool,
+    out_turn: bool,
+    to_device: VecDeque<u8>,
+    from_device: Vec<u8>,
+    error: Option<String>,
+}
+
+impl UsbHost {
+    pub fn new() -> Self {
+        UsbHost {
+            cycles: 0,
+            next_slot: 0,
+            state: State::Detached,
+            address: 0,
+            toggle: false,
+            data: Vec::new(),
+            configuration_len: 0,
+            configuration_value: 0,
+            comm_interface: 0,
+            bulk_in: 0,
+            bulk_out: 0,
+            in_toggle: false,
+            out_toggle: false,
+            out_turn: false,
+            to_device: VecDeque::new(),
+            from_device: Vec::new(),
+            error: None,
+        }
+    }
+
+    /// The serial port is open: enumerated, configured, DTR raised.
+    pub fn configured(&self) -> bool {
+        self.state == State::Configured
+    }
+
+    /// Why enumeration stopped, if it did.
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    pub fn send(&mut self, bytes: &[u8]) {
+        self.to_device.extend(bytes);
+    }
+
+    pub fn take(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.from_device)
+    }
+
+    fn fail(&mut self, why: String) {
+        self.error = Some(why);
+        self.state = State::Failed;
+    }
+
+    fn request(&mut self, request: Request, not_before: u64, us: u64) {
+        self.data.clear();
+        self.state = State::Request {
+            request,
+            stage: Stage::Setup,
+            not_before,
+            deadline: self.cycles + REQUEST_US * us,
+        };
+    }
+
+    /// The setup packet: bmRequestType, bRequest, wValue, wIndex, wLength.
+    fn setup_packet(&self, request: Request) -> [u8; 8] {
+        let packet = |kind: u8, code: u8, value: u16, index: u16, length: u16| {
+            let (v, i, l) = (
+                value.to_le_bytes(),
+                index.to_le_bytes(),
+                length.to_le_bytes(),
+            );
+            [kind, code, v[0], v[1], i[0], i[1], l[0], l[1]]
+        };
+        match request {
+            Request::DeviceDescriptor => packet(0x80, 6, 0x0100, 0, 18),
+            Request::SetAddress => packet(0x00, 5, ADDRESS.into(), 0, 0),
+            Request::ConfigurationHead => packet(0x80, 6, 0x0200, 0, 9),
+            Request::Configuration => packet(0x80, 6, 0x0200, 0, self.configuration_len),
+            Request::SetConfiguration => packet(0x00, 9, self.configuration_value.into(), 0, 0),
+            // CDC PSTN: SET_LINE_CODING, SET_CONTROL_LINE_STATE (DTR and RTS).
+            Request::LineCoding => packet(0x21, 0x20, 0, self.comm_interface.into(), 7),
+            Request::ControlLines => packet(0x21, 0x22, 3, self.comm_interface.into(), 0),
+        }
+    }
+
+    /// Advance by `cycles` of a `clk_sys` running at `sys_hz`.
+    pub(super) fn tick(&mut self, usb: &mut UsbCtrl, cycles: u32, sys_hz: u64) {
+        self.cycles += u64::from(cycles);
+        let us = sys_hz / 1_000_000;
+        if !usb.attached() {
+            if self.state != State::Detached {
+                *self = UsbHost {
+                    cycles: self.cycles,
+                    to_device: std::mem::take(&mut self.to_device),
+                    from_device: std::mem::take(&mut self.from_device),
+                    ..UsbHost::new()
+                };
+            }
+            return;
+        }
+        match self.state {
+            State::Detached => {
+                self.state = State::Debounce {
+                    until: self.cycles + DEBOUNCE_US * us,
+                };
+            }
+            State::Debounce { until } if self.cycles >= until => {
+                usb.bus_reset();
+                self.state = State::Reset {
+                    until: self.cycles + RESET_US * us,
+                };
+            }
+            State::Reset { until } if self.cycles >= until => {
+                self.address = 0;
+                self.request(
+                    Request::DeviceDescriptor,
+                    self.cycles + RECOVERY_US * us,
+                    us,
+                );
+            }
+            State::Request {
+                request,
+                stage,
+                not_before,
+                deadline,
+            } => {
+                if self.cycles >= deadline {
+                    self.fail(format!("{request:?}: no answer in its {stage:?} stage"));
+                } else if self.cycles >= not_before && self.slot(us) {
+                    self.control(usb, request, stage, not_before, deadline, us);
+                }
+            }
+            State::Configured => {
+                if self.slot(us) {
+                    self.bulk(usb);
+                }
+            }
+            State::Debounce { .. } | State::Reset { .. } | State::Failed => {}
+        }
+    }
+
+    /// Whether a transaction may start now; if so, the slot is taken.
+    fn slot(&mut self, us: u64) -> bool {
+        if self.cycles < self.next_slot {
+            return false;
+        }
+        self.next_slot = self.cycles + US_PER_SLOT * us;
+        true
+    }
+
+    /// One transaction of a control transfer.
+    fn control(
+        &mut self,
+        usb: &mut UsbCtrl,
+        request: Request,
+        stage: Stage,
+        not_before: u64,
+        deadline: u64,
+        us: u64,
+    ) {
+        let setup = self.setup_packet(request);
+        let wanted = usize::from(u16::from_le_bytes([setup[6], setup[7]]));
+        let reads = setup[0] & 0x80 != 0;
+        let next = |stage| State::Request {
+            request,
+            stage,
+            not_before,
+            deadline,
+        };
+        match stage {
+            Stage::Setup => {
+                if usb.setup(self.address, setup) {
+                    self.toggle = true;
+                    self.state = next(if wanted > 0 {
+                        Stage::Data
+                    } else {
+                        Stage::Status
+                    });
+                }
+            }
+            Stage::Data if reads => match usb.take_in(self.address, 0) {
+                InReply::Data { pid, bytes } => {
+                    // A repeated packet (the wrong toggle) is acknowledged and dropped.
+                    if pid == self.toggle {
+                        self.toggle = !self.toggle;
+                        let short = bytes.len() < 64;
+                        self.data.extend(bytes);
+                        if short || self.data.len() >= wanted {
+                            self.state = next(Stage::Status);
+                        }
+                    }
+                }
+                InReply::Stall => self.fail(format!("{request:?}: stalled")),
+                InReply::Nak => {}
+            },
+            Stage::Data => {
+                // 115200 baud, 8N1: the one request with data out.
+                let mut coding = 115_200u32.to_le_bytes().to_vec();
+                coding.extend([0, 0, 8]);
+                match usb.put_out(self.address, 0, true, &coding) {
+                    OutReply::Ack => self.state = next(Stage::Status),
+                    OutReply::Stall => self.fail(format!("{request:?}: stalled")),
+                    OutReply::Nak => {}
+                }
+            }
+            // The status stage is a zero-length DATA1 the other way.
+            Stage::Status if reads => match usb.put_out(self.address, 0, true, &[]) {
+                OutReply::Ack => self.finish(request, us),
+                OutReply::Stall => self.fail(format!("{request:?}: stalled")),
+                OutReply::Nak => {}
+            },
+            Stage::Status => match usb.take_in(self.address, 0) {
+                InReply::Data { pid: true, bytes } if bytes.is_empty() => {
+                    self.finish(request, us);
+                }
+                InReply::Data { pid, bytes } => self.fail(format!(
+                    "{request:?}: a status stage of {} bytes, DATA{}",
+                    bytes.len(),
+                    u8::from(pid)
+                )),
+                InReply::Stall => self.fail(format!("{request:?}: stalled")),
+                InReply::Nak => {}
+            },
+        }
+    }
+
+    /// A request is complete: take what it answered and go on to the next.
+    fn finish(&mut self, request: Request, us: u64) {
+        let now = self.cycles;
+        match request {
+            Request::DeviceDescriptor => {
+                if self.data.len() != 18 || self.data[1] != 1 {
+                    return self.fail(format!("a device descriptor of {:02x?}", self.data));
+                }
+                self.request(Request::SetAddress, now, us);
+            }
+            Request::SetAddress => {
+                self.address = ADDRESS;
+                self.request(Request::ConfigurationHead, now + SET_ADDRESS_US * us, us);
+            }
+            Request::ConfigurationHead => {
+                if self.data.len() != 9 || self.data[1] != 2 {
+                    return self.fail(format!("a configuration descriptor of {:02x?}", self.data));
+                }
+                self.configuration_len = u16::from_le_bytes([self.data[2], self.data[3]]);
+                self.configuration_value = self.data[5];
+                self.request(Request::Configuration, now, us);
+            }
+            Request::Configuration => {
+                if self.data.len() != usize::from(self.configuration_len) || !self.find_serial() {
+                    return self.fail(format!("no CDC serial interface in {:02x?}", self.data));
+                }
+                self.request(Request::SetConfiguration, now, us);
+            }
+            Request::SetConfiguration => {
+                (self.in_toggle, self.out_toggle) = (false, false);
+                self.request(Request::LineCoding, now, us);
+            }
+            Request::LineCoding => self.request(Request::ControlLines, now, us),
+            Request::ControlLines => self.state = State::Configured,
+        }
+    }
+
+    /// The communication interface (class 2) and the data interface's (class
+    /// 10) bulk endpoints, from the configuration descriptor.
+    fn find_serial(&mut self) -> bool {
+        let (mut class, mut comm) = (0, None);
+        let mut rest = &self.data[..];
+        while rest.len() >= 2 && usize::from(rest[0]) >= 2 && rest.len() >= usize::from(rest[0]) {
+            let (d, after) = rest.split_at(usize::from(rest[0]));
+            rest = after;
+            match d[1] {
+                4 if d.len() >= 9 => {
+                    class = d[5];
+                    if class == 2 {
+                        comm = Some(d[2]);
+                    }
+                }
+                5 if d.len() >= 7 && class == 10 && d[3] & 3 == 2 => {
+                    if d[2] & 0x80 != 0 {
+                        self.bulk_in = d[2] & 0xF;
+                    } else {
+                        self.bulk_out = d[2] & 0xF;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.comm_interface = comm.unwrap_or(0);
+        comm.is_some() && self.bulk_in != 0 && self.bulk_out != 0
+    }
+
+    /// One bulk transaction, the two directions in turn.
+    fn bulk(&mut self, usb: &mut UsbCtrl) {
+        self.out_turn = !self.out_turn;
+        if self.out_turn && !self.to_device.is_empty() {
+            let n = self.to_device.len().min(64);
+            let packet: Vec<u8> = self.to_device.iter().take(n).copied().collect();
+            if usb.put_out(self.address, self.bulk_out, self.out_toggle, &packet) == OutReply::Ack {
+                self.to_device.drain(..n);
+                self.out_toggle = !self.out_toggle;
+            }
+        } else if let InReply::Data { pid, bytes } = usb.take_in(self.address, self.bulk_in) {
+            if pid == self.in_toggle {
+                self.in_toggle = !self.in_toggle;
+                self.from_device.extend(bytes);
+            }
+        }
+    }
+}
+
+impl Default for UsbHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}

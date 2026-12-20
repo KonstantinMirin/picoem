@@ -444,6 +444,15 @@ impl Ppb {
             0xE284 => {
                 self.nvic_ispr[1].fetch_and(!val, Ordering::Relaxed);
             }
+            // NVIC_STIR, the software trigger (Armv8-M ARM D1.2.189): pends
+            // interrupt INTID, bits 8:0. embassy's interrupt executor pends
+            // itself here. Write-only; unprivileged access isn't modelled.
+            0xEF00 => {
+                let irq = val & 0x1FF;
+                if irq < crate::irq::IRQ_COUNT {
+                    self.nvic_ispr[(irq / 32) as usize].fetch_or(1 << (irq % 32), Ordering::Relaxed);
+                }
+            }
             // IABR is read-only; writes are ignored.
             0xE300 | 0xE304 => {}
             // NVIC_IPR0..12 — 4×u8 lanes, each masked to bits [7:5].

@@ -130,5 +130,14 @@ pub trait CoreBus {
     /// read/write wrappers so PPB accesses land in the same wire-format
     /// stream as ordinary bus accesses.
     fn mmio_trace_enabled(&self) -> bool;
+
+    /// An instruction at `pc` begins at the core's clock `now`, and has ended: the clocks it
+    /// waited for flash (`Emulator::enable_xip_cache`). Zero without the cache's timing, and
+    /// always on the threaded bus.
+    fn xip_begin(&mut self, _pc: u32, _core: u8, _now: u64) {}
+    fn xip_end(&mut self, _wide: bool, _core: u8) -> u32 {
+        0
+    }
+
     fn emit_mmio_trace(&mut self, rw: char, size: u32, addr: u32, val: u32, core: u8);
 }

@@ -452,6 +452,8 @@ pub struct Bus {
     /// When flash is loaded, returns pseudo-random noise to simulate
     /// QSPI pin activity (the bootrom samples this to detect flash).
     pub(crate) gpio_hi_noise_state: u32,
+    /// The XIP cache's timing, when it is charged (`Emulator::enable_xip_cache`).
+    pub(crate) xip_timing: Option<Box<crate::xip::XipCache>>,
     /// XIP cache window offset: maps XIP SRAM reads (0x1C00_0000)
     /// to flash content at this byte offset. Set by QMI M0_RFMT writes.
     pub(crate) xip_cache_offset: u32,
@@ -595,6 +597,7 @@ impl Bus {
         Self {
             memory: Memory::new(),
             last_access_cycles: 0,
+            xip_timing: None,
             extra_wait_states: 0,
             peripheral_regs: HashMap::new(),
             resets_state: RESETS_POST_BOOTROM,
@@ -773,6 +776,17 @@ impl Bus {
     }
 
     // --- XIP SRAM helpers (0x1C00_0000..0x1C00_3FFF) ---
+
+    /// A read of flash goes through the XIP cache, when its timing is charged.
+    #[inline(always)]
+    fn charge_xip_read(&mut self, addr: u32, core: u8) {
+        if let Some(xip) = self.xip_timing.as_mut()
+            && addr >> 28 == 1
+            && !Self::is_xip_sram(addr)
+        {
+            xip.data(addr, core as usize);
+        }
+    }
 
     fn is_xip_sram(addr: u32) -> bool {
         (0x1C00_0000..0x1C00_4000).contains(&addr)
@@ -1548,6 +1562,7 @@ impl Bus {
         let (cycles, extra) = Self::read_latency(region);
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
+        self.charge_xip_read(addr, core);
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
@@ -2311,6 +2326,7 @@ impl Bus {
         let (cycles, extra) = Self::read_latency(region);
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
+        self.charge_xip_read(addr, core);
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
@@ -2993,6 +3009,7 @@ impl Bus {
         let (cycles, extra) = Self::read_latency(region);
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
+        self.charge_xip_read(addr, core);
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
@@ -3471,6 +3488,19 @@ impl Default for Bus {
 use crate::core::bus_trait::CoreBus;
 
 impl CoreBus for Bus {
+    #[inline(always)]
+    fn xip_begin(&mut self, pc: u32, core: u8, now: u64) {
+        if let Some(xip) = self.xip_timing.as_mut() {
+            xip.begin(pc, core as usize, now);
+        }
+    }
+    #[inline(always)]
+    fn xip_end(&mut self, wide: bool, core: u8) -> u32 {
+        match self.xip_timing.as_mut() {
+            Some(xip) => xip.end(wide, core as usize),
+            None => 0,
+        }
+    }
     #[inline(always)]
     fn read8(&mut self, addr: u32, core: u8) -> u8 {
         Bus::read8(self, addr, core)

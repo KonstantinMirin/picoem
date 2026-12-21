@@ -4,6 +4,8 @@ use std::sync::atomic::Ordering;
 pub mod bootrom_hooks;
 pub mod bus;
 pub mod core;
+mod xip;
+pub use xip::{XipStats, XipTiming};
 pub mod core_riscv;
 pub mod dma;
 pub mod dreq;
@@ -556,6 +558,10 @@ impl Emulator {
         // other registers return to 0. Re-seeds the backing HashMap via
         // `Self::new()`.
         self.bus.glitch.reset();
+        // The XIP cache's timing, if charged: empty, the QMI idle (`XipCache::reset`).
+        if let Some(xip) = self.bus.xip_timing.as_mut() {
+            xip.reset();
+        }
         // POWMAN quiesces on warm reset — COUNT/MATCH/TIMER/INTR all
         // return to post-power-on zero. Mirrors the Stage 3
         // GLITCH_DETECTOR pattern.
@@ -728,6 +734,27 @@ impl Emulator {
             return Err(EmulatorError::NotSupportedInThreadedMode);
         }
         Ok(self.step_serial())
+    }
+
+    /// Charge the XIP cache's misses at `timing` (`XipTiming::BOOTROM`: flash as the bootrom
+    /// leaves it), the cache empty. Off by default: every read of flash is then a hit, which it is
+    /// on the part only for code that fits the cache's 16 kB. Serial mode only.
+    ///
+    /// The cores run a quantum at a time and the cache remembers only the QMI's last read, so a
+    /// quantum longer than a line's read would let both cores read flash at once: refused.
+    pub fn enable_xip_cache(&mut self, timing: XipTiming) {
+        assert!(
+            self.step_quantum <= timing.line,
+            "enable_xip_cache: step_quantum {} exceeds a line's read, {} clocks",
+            self.step_quantum,
+            timing.line
+        );
+        self.bus.xip_timing = Some(Box::new(xip::XipCache::new(timing)));
+    }
+
+    /// What the XIP cache did since it was enabled; None: it isn't.
+    pub fn xip_stats(&self) -> Option<XipStats> {
+        self.bus.xip_timing.as_ref().map(|x| x.stats())
     }
 
     /// Emulate the bootrom's core-1 launch protocol for a run without the bootrom (RP2350

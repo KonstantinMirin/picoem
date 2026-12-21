@@ -457,8 +457,12 @@ impl CortexM33 {
         // firmware pends via ICSR, peripheral asserts via `assert_irq_core`,
         // and tail-chain-as-re-entry after EXC_RETURN — the subsequent
         // step's top-of-loop check sees the still-pending exception.
-        if let Some(cost) = self.try_take_any_pending_exception(bus) {
-            self.cycles = self.cycles.wrapping_add(cost as u64);
+        // An exception's entry reads its vector, from flash if VTOR is there.
+        bus.xip_begin(crate::xip::ENTRY, self.core_id, self.cycles);
+        let taken = self.try_take_any_pending_exception(bus);
+        let waited = bus.xip_end(false, self.core_id);
+        if let Some(cost) = taken {
+            self.cycles = self.cycles.wrapping_add((cost + waited) as u64);
             return;
         }
 
@@ -476,6 +480,7 @@ impl CortexM33 {
             return;
         }
 
+        bus.xip_begin(pc, self.core_id, self.cycles);
         let mut cycles = self.decode_execute(bus);
 
         // Synchronous bus fault
@@ -508,6 +513,8 @@ impl CortexM33 {
             self.pending_fault = None;
         }
 
+        // What it waited for flash, its fault's vector included.
+        cycles += bus.xip_end(self.last_was_wide(pc), self.core_id);
         self.counters.decode_execute_cycles += cycles as u64;
         self.cycles = self.cycles.wrapping_add(cycles as u64);
     }
@@ -548,8 +555,12 @@ impl CortexM33 {
         debug_assert!(!self.atomics.is_halted(self.core_id as usize));
         debug_assert!(!self.atomics.is_wfe_waiting(self.core_id as usize));
 
-        if let Some(cost) = self.try_take_any_pending_exception(bus) {
-            self.cycles = self.cycles.wrapping_add(cost as u64);
+        // An exception's entry reads its vector, from flash if VTOR is there.
+        bus.xip_begin(crate::xip::ENTRY, self.core_id, self.cycles);
+        let taken = self.try_take_any_pending_exception(bus);
+        let waited = bus.xip_end(false, self.core_id);
+        if let Some(cost) = taken {
+            self.cycles = self.cycles.wrapping_add((cost + waited) as u64);
             return;
         }
 
@@ -562,6 +573,7 @@ impl CortexM33 {
             return;
         }
 
+        bus.xip_begin(pc, self.core_id, self.cycles);
         let mut cycles = self.decode_execute(bus);
 
         let mut fault_handled = false;
@@ -591,6 +603,8 @@ impl CortexM33 {
             self.pending_fault = None;
         }
 
+        // What it waited for flash, its fault's vector included.
+        cycles += bus.xip_end(self.last_was_wide(pc), self.core_id);
         self.counters.decode_execute_cycles += cycles as u64;
         self.cycles = self.cycles.wrapping_add(cycles as u64);
     }

@@ -234,6 +234,13 @@ fn classify_thumb32_misc_control_pure(hw0: u16, hw1: u16) -> bool {
 }
 
 impl CortexM33 {
+    /// Whether the instruction just executed at `pc` is four bytes long; its decoded form is in
+    /// the cache, or it isn't cacheable and can't be flash.
+    pub(crate) fn last_was_wide(&self, pc: u32) -> bool {
+        let entry = self.decode_cache_get(((pc >> 1) & CACHE_INDEX_MASK) as usize);
+        entry.tag == pc && entry.is_wide()
+    }
+
     /// Fetch, decode, and execute one instruction. Returns cycle count.
     ///
     /// Fast path: a PC-keyed cache hit skips `bus.read16` + the wide

@@ -42,5 +42,6 @@ tracing = { workspace = true }
 [target.'cfg(all(target_arch = "x86_64", target_os = "windows"))'.dependencies]
 winapi = { version = "0.3", features = ["processthreadsapi", "winbase"] }
 
-[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+# Every Linux, not only x86_64: `worker.rs` is compiled for any architecture.
+[target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

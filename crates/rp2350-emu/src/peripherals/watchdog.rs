@@ -79,7 +79,13 @@ pub struct WatchdogRegs {
     reason: u32,
     /// SCRATCH0..7 — persist across watchdog-reset per the datasheet.
     scratch: [u32; SCRATCH_COUNT],
+    /// What fired since the last reset, for REASON after it (12.9.7: bit 0 TIMER, bit 1 FORCE).
+    cause: u32,
 }
+
+/// `REASON.TIMER` and `REASON.FORCE`.
+const REASON_TIMER: u32 = 1 << 0;
+const REASON_FORCE: u32 = 1 << 1;
 
 impl WatchdogRegs {
     pub fn new() -> Self {
@@ -89,6 +95,7 @@ impl WatchdogRegs {
             load: 0,
             reason: 0,
             scratch: [0u32; SCRATCH_COUNT],
+            cause: 0,
         }
     }
 
@@ -118,6 +125,9 @@ impl WatchdogRegs {
                 // TRIGGER is write-1-to-fire, self-clearing semantically.
                 let trigger = (staged & CTRL_TRIGGER_BIT) != 0;
                 self.ctrl = staged & !CTRL_TRIGGER_BIT;
+                if trigger {
+                    self.cause |= REASON_FORCE;
+                }
                 trigger
             }
             LOAD_OFFSET => {
@@ -160,6 +170,23 @@ impl WatchdogRegs {
         self.time == 0
     }
 
+    /// Advance the countdown by `ticks` of its tick (TICKS' WATCHDOG domain, 1 us as firmware
+    /// sets it up): `true` when it reaches zero, as [`Self::tick`].
+    #[must_use]
+    pub fn tick_by(&mut self, ticks: u32) -> bool {
+        if ticks == 0 || self.ctrl & CTRL_ENABLE_BIT == 0 || self.ctrl & CTRL_PAUSE_MASK != 0 {
+            return false;
+        }
+        if self.time == 0 {
+            return false;
+        }
+        self.time = self.time.saturating_sub(ticks);
+        if self.time == 0 {
+            self.cause |= REASON_TIMER;
+        }
+        self.time == 0
+    }
+
     /// Clear the reset-firing state after the Bus has processed a
     /// watchdog-reset. Preserves SCRATCH0..7 (datasheet §4.7 — they
     /// survive a WDT reset). Clears countdown and `ENABLE` so the
@@ -168,7 +195,8 @@ impl WatchdogRegs {
         self.ctrl = 0;
         self.time = 0;
         self.load = 0;
-        self.reason = 0;
+        // REASON says what fired (12.9.7: "Logs the reason for the last reset").
+        self.reason = std::mem::take(&mut self.cause);
         // scratch[] preserved intentionally.
     }
 

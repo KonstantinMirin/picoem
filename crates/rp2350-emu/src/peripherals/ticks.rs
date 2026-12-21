@@ -207,6 +207,12 @@ impl TicksRegs {
         std::mem::take(&mut self.domains[DOMAIN_TIMER0].pending_edges)
     }
 
+    /// Drain and return pending edges from the WATCHDOG domain: the watchdog's countdown ticks
+    /// (RP2350 datasheet 12.9.2, 8.5).
+    pub fn take_watchdog_edges(&mut self) -> u32 {
+        std::mem::take(&mut self.domains[DOMAIN_WATCHDOG].pending_edges)
+    }
+
     /// Drain and return pending edges from the TIMER1 domain.
     pub fn take_timer1_edges(&mut self) -> u32 {
         std::mem::take(&mut self.domains[DOMAIN_TIMER1].pending_edges)

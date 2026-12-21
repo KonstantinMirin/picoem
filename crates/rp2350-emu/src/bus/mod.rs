@@ -1237,11 +1237,11 @@ impl Bus {
             self.dma.route_irqs(&self.atomics);
         }
 
-        // WATCHDOG countdown — one cycle per `tick_peripherals` invocation
-        // (HLD V5 §7.D.3). Simplification: not scaled by `sys_clks`; the
-        // granularity matches the paced step-quantum tick loop closely
-        // enough for the LOAD=100 / fire-within-130-cycles test bound.
-        if self.watchdog.tick() {
+        // WATCHDOG countdown: one per tick of TICKS' WATCHDOG domain (RP2350 datasheet 12.9.2:
+        // "the watchdog instead takes a tick input from the system-level ticks block"), 1 us as
+        // firmware sets it up; not once per `tick_peripherals` call, whatever the quantum.
+        let watchdog_ticks = self.ticks.take_watchdog_edges();
+        if self.watchdog.tick_by(watchdog_ticks) {
             self.set_watchdog_reset();
         }
     }

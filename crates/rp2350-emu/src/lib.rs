@@ -1400,6 +1400,38 @@ impl Emulator {
         Some((f64::from(compare) / (f64::from(slice.top) + 1.0)).min(1.0))
     }
 
+    /// Whether the watchdog fired (its countdown ran out, or `CTRL.TRIGGER`) since the last call;
+    /// if so, part of what its reset does, then cleared: the PWM block, `IO_BANK0` and both
+    /// timers back to their reset state, both cores reset and stopped (nothing wakes them), and
+    /// REASON saying what fired. Firmware's `PSM_WDSEL` decides how far the part's reset goes; the
+    /// cores and the peripherals are in its sequence for both the pico-sdk's and embassy-rp's.
+    /// The pads are as the part leaves them with `POWMAN_WDSEL.RESET_SWCORE` clear, its reset
+    /// value: their isolation latches stay open (9.7: `ISO` is "not reset by the PADS register
+    /// block reset driven by the RESETS control registers"), so with `PADS_BANK0` and `IO_BANK0`
+    /// held in reset each pin is undriven and pulled low (9.3). Not modelled: `RESET_SWCORE` set,
+    /// which would latch each pin at its last level until software clears `ISO`; and the reboot
+    /// that follows (the bootrom, then the image): a harness that wants the image again starts it
+    /// again.
+    pub fn take_watchdog_reset(&mut self) -> bool {
+        if !self.bus.watchdog_reset_requested() {
+            return false;
+        }
+        self.bus.clear_watchdog_reset();
+        self.bus.watchdog.post_reset();
+        self.bus.pwm.reset();
+        self.bus.io_bank0.reset();
+        self.bus.timer0.reset();
+        self.bus.timer1.reset();
+        let atomics = Arc::clone(&self.bus.atomics);
+        if let Cores::Arm(arm) = &mut self.cores {
+            for (i, core) in arm.iter_mut().enumerate() {
+                *core = CortexM33::new(i as u8, Arc::clone(&atomics));
+                core.halt();
+            }
+        }
+        true
+    }
+
     /// Plug a computer into the USB port: a host that enumerates a CDC
     /// serial device and opens its port ([`peripherals::usb_host`]).
     pub fn attach_usb_host(&mut self) {

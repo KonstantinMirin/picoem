@@ -212,6 +212,9 @@ pub struct CoreCounters {
     pub wfe_cycles: u64,
     pub sram_reads: u64,
     pub sram_writes: u64,
+    /// An upper bound on the instruction fetches from SRAM: one per instruction executed from it,
+    /// two for a 4-byte one that straddles two words (a 32-bit fetch serves at most one of each).
+    pub sram_fetches: u64,
     pub sio_accesses: u64,
     pub peripheral_accesses: u64,
     pub ppb_accesses: u64,
@@ -220,6 +223,12 @@ pub struct CoreCounters {
 impl CoreCounters {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    fn count_fetch(&mut self, pc: u32, wide: bool) {
+        if pc >> 28 == 0x2 {
+            self.sram_fetches += 1 + u64::from(wide && pc & 2 != 0);
+        }
     }
 
     fn classify_access(&mut self, addr: u32, is_write: bool) {
@@ -514,7 +523,9 @@ impl CortexM33 {
         }
 
         // What it waited for flash, its fault's vector included.
-        cycles += bus.xip_end(self.last_was_wide(pc), self.core_id);
+        let wide = self.last_was_wide(pc);
+        self.counters.count_fetch(pc, wide);
+        cycles += bus.xip_end(wide, self.core_id);
         self.counters.decode_execute_cycles += cycles as u64;
         self.cycles = self.cycles.wrapping_add(cycles as u64);
     }
@@ -604,7 +615,9 @@ impl CortexM33 {
         }
 
         // What it waited for flash, its fault's vector included.
-        cycles += bus.xip_end(self.last_was_wide(pc), self.core_id);
+        let wide = self.last_was_wide(pc);
+        self.counters.count_fetch(pc, wide);
+        cycles += bus.xip_end(wide, self.core_id);
         self.counters.decode_execute_cycles += cycles as u64;
         self.cycles = self.cycles.wrapping_add(cycles as u64);
     }

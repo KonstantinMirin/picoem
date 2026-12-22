@@ -306,6 +306,10 @@ pub struct I2cRegs {
     /// Analog SCL rise in `clk_sys` cycles, added to every SCL rising
     /// edge of the timed model. Host configuration.
     scl_rise_cycles: u32,
+    /// Something outside holds SCL low (a shorted line, a target stuck mid-byte): the timed master
+    /// makes no progress until it lets go, as DW_apb_i2c with its SCL stuck-low timeout off.
+    /// Host configuration.
+    scl_held_low: bool,
     /// Attached targets by 7-bit address. Host configuration.
     targets: Vec<(u8, Box<dyn I2cTarget>)>,
     master: Master,
@@ -348,6 +352,7 @@ impl I2cRegs {
             dreq_rx,
             timed: false,
             scl_rise_cycles: 0,
+            scl_held_low: false,
             targets: Vec::new(),
             master: Master::default(),
         }
@@ -386,6 +391,12 @@ impl I2cRegs {
     /// time.
     pub fn set_scl_rise_cycles(&mut self, cycles: u32) {
         self.scl_rise_cycles = cycles;
+    }
+
+    /// Hold SCL low from outside, or let go ([`Self::scl_held_low`]): while held, the timed master
+    /// stalls where it is.
+    pub fn set_scl_held_low(&mut self, held: bool) {
+        self.scl_held_low = held;
     }
 
     /// Attach `target` at the 7-bit `address`, replacing (and returning)
@@ -854,7 +865,7 @@ impl I2cRegs {
     /// 1112). `RESTART_DET` is a slave-mode interrupt (Table 1119) and
     /// stays clear; `START_DET` marks both kinds of START.
     pub fn tick(&mut self, cycles: u32, _clock_tree: &ClockTree, irqs: &mut u64) {
-        if self.timed {
+        if self.timed && !self.scl_held_low {
             self.run(cycles as u64);
             self.update_levels();
         }

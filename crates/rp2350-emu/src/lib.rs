@@ -1714,6 +1714,16 @@ impl Emulator {
         self.with_i2c(bus, |i2c| i2c.set_scl_rise_cycles(cycles));
     }
 
+    /// Hold I2C`bus`'s SCL low from outside, or let go: a shorted line or a target stuck
+    /// mid-byte. While held the timed master (attach a target first) makes no progress, as
+    /// DW_apb_i2c with its SCL stuck-low timeout off; firmware sees a transfer that never ends.
+    ///
+    /// # Panics
+    /// If `bus` is not 0 or 1.
+    pub fn hold_i2c_scl_low(&mut self, bus: usize, held: bool) {
+        self.with_i2c(bus, |i2c| i2c.set_scl_held_low(held));
+    }
+
     /// Run `f` on I2C instance `bus`, wherever it lives (the Serial bus,
     /// or the threaded runtime once promoted).
     fn with_i2c<R>(

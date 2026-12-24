@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 pub mod bootrom_hooks;
 pub mod bus;
 pub mod core;
+mod contention;
 mod xip;
 pub use xip::{XipStats, XipTiming};
 pub mod core_riscv;
@@ -752,6 +753,20 @@ impl Emulator {
         self.bus.xip_timing = Some(Box::new(xip::XipCache::new(timing)));
     }
 
+    /// Charge SRAM bank contention between the cores (`contention`): core 0 first on the bus, as
+    /// BUS_PRIORITY.PROC0 sets it, core 1 waiting a cycle for each access to a bank core 0 holds
+    /// in a cycle its instruction overlaps. Off by default (the cores then never contend).
+    /// Serial mode only.
+    pub fn enable_sram_contention(&mut self) {
+        self.bus.contention = Some(Box::new(contention::Contention::new(self.step_quantum)));
+    }
+
+    /// The cycles core 1 has waited for core 0 at the SRAM since contention was enabled; None:
+    /// it isn't.
+    pub fn sram_contention_waited(&self) -> Option<u64> {
+        self.bus.contention.as_ref().map(|c| c.core1_waited)
+    }
+
     /// What the XIP cache did since it was enabled; None: it isn't.
     pub fn xip_stats(&self) -> Option<XipStats> {
         self.bus.xip_timing.as_ref().map(|x| x.stats())
@@ -852,6 +867,10 @@ impl Emulator {
         // instead of a one-quantum-stale value.
         self.update_gpio();
 
+        // Core 0's banks are this quantum's alone.
+        if let Some(c) = self.bus.contention.as_mut() {
+            c.quantum(self.clock.cycles);
+        }
         match &mut self.cores {
             Cores::Arm(cs) => step_pair_arm(cs, &mut self.bus, target),
             Cores::RiscV(cs) => step_pair_riscv(cs, &mut self.bus, target),

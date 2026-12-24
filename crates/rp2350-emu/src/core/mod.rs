@@ -490,6 +490,7 @@ impl CortexM33 {
         }
 
         bus.xip_begin(pc, self.core_id, self.cycles);
+        bus.contention_begin(pc, self.core_id, self.cycles);
         let mut cycles = self.decode_execute(bus);
 
         // Synchronous bus fault
@@ -526,6 +527,7 @@ impl CortexM33 {
         let wide = self.last_was_wide(pc);
         self.counters.count_fetch(pc, wide);
         cycles += bus.xip_end(wide, self.core_id);
+        cycles += bus.contention_end(cycles, self.core_id);
         self.counters.decode_execute_cycles += cycles as u64;
         self.cycles = self.cycles.wrapping_add(cycles as u64);
     }
@@ -585,6 +587,7 @@ impl CortexM33 {
         }
 
         bus.xip_begin(pc, self.core_id, self.cycles);
+        bus.contention_begin(pc, self.core_id, self.cycles);
         let mut cycles = self.decode_execute(bus);
 
         let mut fault_handled = false;
@@ -618,6 +621,7 @@ impl CortexM33 {
         let wide = self.last_was_wide(pc);
         self.counters.count_fetch(pc, wide);
         cycles += bus.xip_end(wide, self.core_id);
+        cycles += bus.contention_end(cycles, self.core_id);
         self.counters.decode_execute_cycles += cycles as u64;
         self.cycles = self.cycles.wrapping_add(cycles as u64);
     }

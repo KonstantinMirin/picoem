@@ -454,6 +454,8 @@ pub struct Bus {
     pub(crate) gpio_hi_noise_state: u32,
     /// The XIP cache's timing, when it is charged (`Emulator::enable_xip_cache`).
     pub(crate) xip_timing: Option<Box<crate::xip::XipCache>>,
+    /// SRAM bank contention between the cores (`Emulator::enable_sram_contention`); None: off.
+    pub(crate) contention: Option<Box<crate::contention::Contention>>,
     /// XIP cache window offset: maps XIP SRAM reads (0x1C00_0000)
     /// to flash content at this byte offset. Set by QMI M0_RFMT writes.
     pub(crate) xip_cache_offset: u32,
@@ -598,6 +600,7 @@ impl Bus {
             memory: Memory::new(),
             last_access_cycles: 0,
             xip_timing: None,
+            contention: None,
             extra_wait_states: 0,
             peripheral_regs: HashMap::new(),
             resets_state: RESETS_POST_BOOTROM,
@@ -1563,6 +1566,9 @@ impl Bus {
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
         self.charge_xip_read(addr, core);
+        if let Some(c) = self.contention.as_mut() {
+            c.note(addr, core as usize);
+        }
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
@@ -1746,6 +1752,9 @@ impl Bus {
     }
 
     pub fn write8(&mut self, addr: u32, val: u8, core: u8) {
+        if let Some(c) = self.contention.as_mut() {
+            c.note(addr, core as usize);
+        }
         let addr = canon_oracle_addr(addr);
         // RV32A: any write can invalidate an LR/SC reservation on either
         // core. HLD §4.7.
@@ -2327,6 +2336,9 @@ impl Bus {
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
         self.charge_xip_read(addr, core);
+        if let Some(c) = self.contention.as_mut() {
+            c.note(addr, core as usize);
+        }
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
@@ -2512,6 +2524,9 @@ impl Bus {
     }
 
     pub fn write16(&mut self, addr: u32, val: u16, core: u8) {
+        if let Some(c) = self.contention.as_mut() {
+            c.note(addr, core as usize);
+        }
         let addr = canon_oracle_addr(addr);
         // Phase 0b.1 Commit B: PPB addresses route through
         // `CortexM33::bus_write16`.
@@ -3010,6 +3025,9 @@ impl Bus {
         self.last_access_cycles = cycles;
         self.extra_wait_states += extra;
         self.charge_xip_read(addr, core);
+        if let Some(c) = self.contention.as_mut() {
+            c.note(addr, core as usize);
+        }
 
         let offset = match region {
             0x2 => addr & 0x00FF_FFFF, // strip SRAM alias bits [27:24]
@@ -3137,6 +3155,9 @@ impl Bus {
     }
 
     pub fn write32(&mut self, addr: u32, val: u32, core: u8) {
+        if let Some(c) = self.contention.as_mut() {
+            c.note(addr, core as usize);
+        }
         let addr = canon_oracle_addr(addr);
         // Phase 0b.1 Commit B: PPB addresses are routed through
         // `CortexM33::bus_write32` before reaching here.
@@ -3498,6 +3519,19 @@ impl CoreBus for Bus {
     fn xip_end(&mut self, wide: bool, core: u8) -> u32 {
         match self.xip_timing.as_mut() {
             Some(xip) => xip.end(wide, core as usize),
+            None => 0,
+        }
+    }
+    #[inline(always)]
+    fn contention_begin(&mut self, pc: u32, core: u8, now: u64) {
+        if let Some(c) = self.contention.as_mut() {
+            c.begin(pc, core as usize, now);
+        }
+    }
+    #[inline(always)]
+    fn contention_end(&mut self, cycles: u32, core: u8) -> u32 {
+        match self.contention.as_mut() {
+            Some(c) => c.end(cycles, core as usize),
             None => 0,
         }
     }

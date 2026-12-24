@@ -139,5 +139,13 @@ pub trait CoreBus {
         0
     }
 
+    /// The same for SRAM bank contention (`Emulator::enable_sram_contention`): an instruction at
+    /// `pc` begins at `now`, and has taken `cycles`: the clocks it waited for the other core.
+    /// Zero with contention off, and always on the threaded bus.
+    fn contention_begin(&mut self, _pc: u32, _core: u8, _now: u64) {}
+    fn contention_end(&mut self, _cycles: u32, _core: u8) -> u32 {
+        0
+    }
+
     fn emit_mmio_trace(&mut self, rw: char, size: u32, addr: u32, val: u32, core: u8);
 }

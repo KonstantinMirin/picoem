@@ -90,9 +90,13 @@ const STATUS_SUSPENDED: u32 = 1 << 4;
 const STATUS_RESUME: u32 = 1 << 11;
 const STATUS_SETUP_REC: u32 = 1 << 17;
 const STATUS_BUS_RESET: u32 = 1 << 19;
+const STATUS_CRC_ERROR: u32 = 1 << 24;
+const STATUS_RX_TIMEOUT: u32 = 1 << 27;
 const STATUS_DATA_SEQ_ERROR: u32 = 1 << 31;
 const INTR_BUFF_STATUS: u32 = 1 << 4;
 const INTR_ERROR_DATA_SEQ: u32 = 1 << 5;
+const INTR_ERROR_CRC: u32 = 1 << 6;
+const INTR_ERROR_RX_TIMEOUT: u32 = 1 << 9;
 const INTR_BUS_RESET: u32 = 1 << 12;
 const INTR_DEV_SUSPEND: u32 = 1 << 14;
 const INTR_DEV_RESUME_FROM_HOST: u32 = 1 << 15;
@@ -315,6 +319,11 @@ impl UsbCtrl {
                 INTR_ERROR_DATA_SEQ,
             )
             | on(self.sie_status & STATUS_BUS_RESET != 0, INTR_BUS_RESET)
+            | on(self.sie_status & STATUS_CRC_ERROR != 0, INTR_ERROR_CRC)
+            | on(
+                self.sie_status & STATUS_RX_TIMEOUT != 0,
+                INTR_ERROR_RX_TIMEOUT,
+            )
             | on(self.sie_status & STATUS_SETUP_REC != 0, INTR_SETUP_REQ)
             | on(self.sie_status & STATUS_SUSPENDED != 0, INTR_DEV_SUSPEND)
             | on(
@@ -428,6 +437,23 @@ impl UsbCtrl {
 
     /// An IN token to `ep`, the packet acknowledged.
     pub(super) fn take_in(&mut self, address: u8, ep: u8) -> InReply {
+        self.send_in(address, ep, true)
+    }
+
+    /// An OUT data packet that reached the device corrupted: its SIE drops it with no handshake
+    /// and flags `SIE_STATUS.CRC_ERROR` (`INTR.ERROR_CRC`); the buffer is untouched.
+    pub(super) fn corrupt_out(&mut self) {
+        self.sie_status |= STATUS_CRC_ERROR;
+    }
+
+    /// An IN token to `ep` whose data reached the host corrupted, so the host sends no ACK: the
+    /// device times out waiting (`SIE_STATUS.RX_TIMEOUT`, `INTR.ERROR_RX_TIMEOUT`) and keeps the
+    /// buffer to send again. The reply is what the device sent.
+    pub(super) fn take_in_unacknowledged(&mut self, address: u8, ep: u8) -> InReply {
+        self.send_in(address, ep, false)
+    }
+
+    fn send_in(&mut self, address: u8, ep: u8, acknowledged: bool) -> InReply {
         let (buffer, interrupt, enabled) = self.endpoint(ep, false);
         let control = self.read_dpram(Self::buffer_control(ep, false), 4);
         if !self.answers(address) || !enabled {
@@ -442,7 +468,11 @@ impl UsbCtrl {
         let bytes = (0..(control & LENGTH).min(64))
             .map(|i| self.read_dpram(buffer + i, 1) as u8)
             .collect();
-        self.complete(ep, false, control & !(AVAILABLE | FULL), interrupt);
+        if acknowledged {
+            self.complete(ep, false, control & !(AVAILABLE | FULL), interrupt);
+        } else {
+            self.sie_status |= STATUS_RX_TIMEOUT;
+        }
         InReply::Data {
             pid: control & PID != 0,
             bytes,

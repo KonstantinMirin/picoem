@@ -171,6 +171,8 @@ mod usb {
     const RESUME: u32 = 1 << 11;
     const DEV_SUSPEND: u32 = 1 << 14;
     const DEV_RESUME_FROM_HOST: u32 = 1 << 15;
+    const CRC_ERROR: u32 = 1 << 24;
+    const RX_TIMEOUT: u32 = 1 << 27;
     const SETUP_REC: u32 = 1 << 17;
     const BUS_RESET: u32 = 1 << 19;
     const AVAILABLE: u32 = 1 << 10;
@@ -404,6 +406,64 @@ mod usb {
         // The packet sent while suspended arrives now.
         d.wait(BUFF_STATUS, 1 << 7);
         assert_eq!(d.bytes(0x180, 1), b"x");
+    }
+
+    /// USB 2.0 8.5.2: a corrupted data packet is retried, and the device sees only the error
+    /// flags (CRC_ERROR for its OUT, RX_TIMEOUT for its IN, the buffer untouched); the data
+    /// arrives once, whole, with its toggle; three errors in a row on one transaction fail it.
+    #[test]
+    fn corrupted_packets_are_retried_and_three_in_a_row_fail() {
+        let mut d = Device::new();
+        d.enumerate();
+        let out = DPRAM + 0x80 + 8 * 3 + 4;
+        // One corruption: an odd count, so a toggle flipped by an error would show.
+        d.emu.usb_host().unwrap().corrupt_packets(1);
+        d.emu.usb_host().unwrap().send(b"abc");
+        d.emu.mmio_write32(out, 64 | AVAILABLE);
+        d.wait(SIE_STATUS, CRC_ERROR);
+        assert_ne!(
+            d.emu.mmio_read32(out) & AVAILABLE,
+            0,
+            "a corrupted OUT leaves the buffer"
+        );
+        d.emu.mmio_write32(SIE_STATUS, CRC_ERROR);
+        d.wait(BUFF_STATUS, 1 << 7);
+        d.emu.mmio_write32(BUFF_STATUS, 1 << 7);
+        let control = d.emu.mmio_read32(out);
+        assert_eq!(control & 0x3FF, 3);
+        assert_eq!(control & DATA1, 0, "still the first packet's DATA0");
+        assert_eq!(d.bytes(0x180, 3), b"abc");
+        assert_eq!(d.emu.usb_host().unwrap().retries(), 1);
+
+        d.emu.usb_host().unwrap().corrupt_packets(2);
+        d.fill(0x1C0, b"xyz");
+        let at = DPRAM + 0x80 + 8 * 2;
+        d.emu.mmio_write32(at, FULL | 3 | AVAILABLE);
+        d.wait(SIE_STATUS, RX_TIMEOUT);
+        assert_ne!(
+            d.emu.mmio_read32(at) & AVAILABLE,
+            0,
+            "an IN not acknowledged stays to send again"
+        );
+        d.emu.mmio_write32(SIE_STATUS, RX_TIMEOUT);
+        d.wait(BUFF_STATUS, 1 << 4);
+        assert_eq!(d.emu.usb_host().unwrap().take(), b"xyz", "once, whole");
+        assert_eq!(d.emu.usb_host().unwrap().retries(), 3);
+        assert!(d.emu.usb_host().unwrap().error().is_none());
+
+        d.emu.usb_host().unwrap().corrupt_packets(3);
+        d.emu.usb_host().unwrap().send(b"lost");
+        d.emu.mmio_write32(out, 64 | AVAILABLE | DATA1);
+        let until = d.emu.cycles() + 150_000;
+        while d.emu.cycles() < until {
+            d.emu.step().unwrap();
+        }
+        let error = d.emu.usb_host().unwrap().error().map(str::to_owned);
+        assert_eq!(
+            error.as_deref(),
+            Some("bulk OUT: 3 errors in a row, given up")
+        );
+        assert!(!d.emu.usb_host().unwrap().configured());
     }
 
     #[test]

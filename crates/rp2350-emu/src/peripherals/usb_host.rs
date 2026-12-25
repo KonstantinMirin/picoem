@@ -17,8 +17,14 @@
 //! [`UsbHost::resume`] drives resume for 20 ms, then the device sees it
 //! (`SIE_STATUS.RESUME`) and the traffic goes on.
 //!
+//! Transmission errors (USB 2.0 §8.5.2, §8.6.4): [`UsbHost::corrupt_packets`] corrupts the next
+//! bulk data packets on the wire. A corrupted OUT packet is dropped by the device (no handshake,
+//! `SIE_STATUS.CRC_ERROR`); a corrupted IN packet gets no ACK (the device times out,
+//! `SIE_STATUS.RX_TIMEOUT`, and sends the same buffer again). The host retries the transaction in
+//! a later slot; after three errors in a row on one transaction it gives up and the port fails.
+//!
 //! Not modelled: SOF, low-speed, hubs, isochronous and interrupt endpoints (the
-//! CDC notification endpoint is never polled), transmission errors, and remote
+//! CDC notification endpoint is never polled), errors in tokens and handshakes, and remote
 //! wakeup.
 
 use std::collections::VecDeque;
@@ -32,6 +38,8 @@ const DEBOUNCE_US: u64 = 100_000;
 const RESET_US: u64 = 10_000;
 const RECOVERY_US: u64 = 10_000;
 const SET_ADDRESS_US: u64 = 2_000;
+/// A transaction failed this many times in a row is given up (USB 2.0 §8.5.2: "three errors").
+const STRIKES: u32 = 3;
 /// A device must finish a request in 5 s (USB 2.0 §9.2.6.1).
 const REQUEST_US: u64 = 5_000_000;
 /// A device suspends after 3 ms of idle bus (§7.1.7.6); a host drives resume for at least
@@ -114,6 +122,11 @@ pub struct UsbHost {
     suspend_taken: Option<u64>,
     resume_told: Option<u64>,
     resume_taken: Option<u64>,
+    /// Bulk data packets still to corrupt, the errors in a row on the current transaction of each
+    /// direction (OUT, IN), and the retries made.
+    corrupt: u32,
+    strikes: [u32; 2],
+    retries: u64,
 }
 
 impl UsbHost {
@@ -140,6 +153,9 @@ impl UsbHost {
             suspend_taken: None,
             resume_told: None,
             resume_taken: None,
+            corrupt: 0,
+            strikes: [0; 2],
+            retries: 0,
         }
     }
 
@@ -174,6 +190,29 @@ impl UsbHost {
     /// The same for the latest resume (`SIE_STATUS.RESUME`).
     pub fn resume_taken_cycles(&self) -> Option<u64> {
         self.resume_taken
+    }
+
+    /// Corrupt the next `n` bulk data packets on the wire, in either direction (module docs).
+    pub fn corrupt_packets(&mut self, n: u32) {
+        self.corrupt += n;
+    }
+
+    /// The bulk transactions retried after an error so far.
+    pub fn retries(&self) -> u64 {
+        self.retries
+    }
+
+    /// One more error on the current transaction of direction `dir` (0 OUT, 1 IN): retried, or
+    /// given up at the third.
+    fn strike(&mut self, dir: usize) {
+        self.corrupt -= 1;
+        self.strikes[dir] += 1;
+        if self.strikes[dir] >= STRIKES {
+            let name = ["OUT", "IN"][dir];
+            self.fail(format!("bulk {name}: {STRIKES} errors in a row, given up"));
+        } else {
+            self.retries += 1;
+        }
     }
 
     /// The port is suspended or resuming.
@@ -473,13 +512,24 @@ impl UsbHost {
     fn bulk(&mut self, usb: &mut UsbCtrl) {
         self.out_turn = !self.out_turn;
         if self.out_turn && !self.to_device.is_empty() {
+            if self.corrupt > 0 {
+                usb.corrupt_out();
+                self.strike(0);
+                return;
+            }
             let n = self.to_device.len().min(64);
             let packet: Vec<u8> = self.to_device.iter().take(n).copied().collect();
             if usb.put_out(self.address, self.bulk_out, self.out_toggle, &packet) == OutReply::Ack {
                 self.to_device.drain(..n);
                 self.out_toggle = !self.out_toggle;
+                self.strikes[0] = 0;
+            }
+        } else if self.corrupt > 0 {
+            if let InReply::Data { .. } = usb.take_in_unacknowledged(self.address, self.bulk_in) {
+                self.strike(1);
             }
         } else if let InReply::Data { pid, bytes } = usb.take_in(self.address, self.bulk_in) {
+            self.strikes[1] = 0;
             if pid == self.in_toggle {
                 self.in_toggle = !self.in_toggle;
                 self.from_device.extend(bytes);

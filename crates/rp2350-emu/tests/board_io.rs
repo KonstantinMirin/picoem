@@ -166,6 +166,11 @@ mod usb {
     const BUFF_STATUS: u32 = REGS + 0x58;
     const INTE: u32 = REGS + 0x90;
     const INTS: u32 = REGS + 0x98;
+    const INTR: u32 = REGS + 0x8C;
+    const SUSPENDED: u32 = 1 << 4;
+    const RESUME: u32 = 1 << 11;
+    const DEV_SUSPEND: u32 = 1 << 14;
+    const DEV_RESUME_FROM_HOST: u32 = 1 << 15;
     const SETUP_REC: u32 = 1 << 17;
     const BUS_RESET: u32 = 1 << 19;
     const AVAILABLE: u32 = 1 << 10;
@@ -323,6 +328,67 @@ mod usb {
         d.fill(0x1C0, b"lost");
         d.transfer(2, false, FULL | DATA1 | 4);
         assert_eq!(d.emu.usb_host().unwrap().take(), b"");
+    }
+
+    /// USB 2.0 §7.1.7.6-7: a device suspends after 3 ms of idle bus and sees resume once the
+    /// host has driven it for 20 ms; nothing moves in between, and the traffic goes on after.
+    #[test]
+    fn the_host_suspends_and_resumes_the_port() {
+        let mut d = Device::new();
+        d.enumerate();
+        let ms = |n: u64| n * 150_000;
+        d.emu.usb_host().unwrap().suspend();
+        d.emu.usb_host().unwrap().send(b"x");
+        // A buffer offered while suspended stays the controller's.
+        let out = DPRAM + 0x80 + 8 * 3 + 4;
+        d.emu.mmio_write32(out, 64 | AVAILABLE);
+        let start = d.emu.cycles();
+        while d.emu.cycles() < start + ms(2) {
+            d.emu.step().unwrap();
+        }
+        assert_eq!(
+            d.emu.mmio_read32(SIE_STATUS) & SUSPENDED,
+            0,
+            "not before 3 ms"
+        );
+        d.wait(SIE_STATUS, SUSPENDED);
+        let at = d.emu.cycles() - start;
+        assert!(
+            (ms(3)..ms(3) + ms(1) / 10).contains(&at),
+            "suspended at {at} cycles"
+        );
+        assert_ne!(d.emu.mmio_read32(INTR) & DEV_SUSPEND, 0);
+        d.emu.mmio_write32(SIE_STATUS, SUSPENDED);
+        assert_eq!(
+            d.emu.mmio_read32(INTR) & DEV_SUSPEND,
+            0,
+            "cleared by writing the bit"
+        );
+        while d.emu.cycles() < start + ms(30) {
+            d.emu.step().unwrap();
+        }
+        assert_ne!(
+            d.emu.mmio_read32(out) & AVAILABLE,
+            0,
+            "no traffic while suspended"
+        );
+        assert!(d.emu.usb_host().unwrap().suspended());
+
+        d.emu.usb_host().unwrap().resume(150_000_000);
+        let woken = d.emu.cycles();
+        d.wait(SIE_STATUS, RESUME);
+        let at = d.emu.cycles() - woken;
+        assert!(
+            (ms(20)..ms(20) + ms(1) / 10).contains(&at),
+            "resumed at {at} cycles"
+        );
+        assert_ne!(d.emu.mmio_read32(INTR) & DEV_RESUME_FROM_HOST, 0);
+        d.emu.mmio_write32(SIE_STATUS, RESUME);
+        assert_eq!(d.emu.mmio_read32(INTR) & DEV_RESUME_FROM_HOST, 0);
+        assert!(!d.emu.usb_host().unwrap().suspended());
+        // The packet sent while suspended arrives now.
+        d.wait(BUFF_STATUS, 1 << 7);
+        assert_eq!(d.bytes(0x180, 1), b"x");
     }
 
     #[test]

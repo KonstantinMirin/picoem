@@ -86,12 +86,16 @@ const INTS: u32 = 0x098;
 // SIE_CTRL, SIE_STATUS and INTR bits (datasheet §12.7.5).
 const PULLUP_EN: u32 = 1 << 16;
 const EP0_INT_1BUF: u32 = 1 << 29;
+const STATUS_SUSPENDED: u32 = 1 << 4;
+const STATUS_RESUME: u32 = 1 << 11;
 const STATUS_SETUP_REC: u32 = 1 << 17;
 const STATUS_BUS_RESET: u32 = 1 << 19;
 const STATUS_DATA_SEQ_ERROR: u32 = 1 << 31;
 const INTR_BUFF_STATUS: u32 = 1 << 4;
 const INTR_ERROR_DATA_SEQ: u32 = 1 << 5;
 const INTR_BUS_RESET: u32 = 1 << 12;
+const INTR_DEV_SUSPEND: u32 = 1 << 14;
+const INTR_DEV_RESUME_FROM_HOST: u32 = 1 << 15;
 const INTR_SETUP_REQ: u32 = 1 << 16;
 const CONTROLLER_EN: u32 = 1 << 0;
 // Buffer control, buffer 0 (datasheet §12.7.4.1), and endpoint control.
@@ -312,6 +316,24 @@ impl UsbCtrl {
             )
             | on(self.sie_status & STATUS_BUS_RESET != 0, INTR_BUS_RESET)
             | on(self.sie_status & STATUS_SETUP_REC != 0, INTR_SETUP_REQ)
+            | on(self.sie_status & STATUS_SUSPENDED != 0, INTR_DEV_SUSPEND)
+            | on(
+                self.sie_status & STATUS_RESUME != 0,
+                INTR_DEV_RESUME_FROM_HOST,
+            )
+    }
+
+    /// The bus has been idle long enough that the device suspends (USB 2.0 §7.1.7.6):
+    /// `SIE_STATUS.SUSPENDED`, whose change `INTR.DEV_SUSPEND` reports until firmware writes the
+    /// bit to clear it.
+    pub(crate) fn enter_suspend(&mut self) {
+        self.sie_status |= STATUS_SUSPENDED;
+    }
+
+    /// The host has signalled resume (USB 2.0 §7.1.7.7): `SIE_STATUS.RESUME`, reported by
+    /// `INTR.DEV_RESUME_FROM_HOST` until firmware writes the bit to clear it.
+    pub(crate) fn host_resume(&mut self) {
+        self.sie_status |= STATUS_RESUME;
     }
 
     fn ints(&self) -> u32 {

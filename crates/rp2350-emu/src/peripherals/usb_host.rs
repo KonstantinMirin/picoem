@@ -12,9 +12,14 @@
 //! One transaction is tried per 50 µs slot (a 64-byte bulk packet takes about
 //! that at 12 Mbit/s). A NAK is retried in a later slot.
 //!
-//! Not modelled: SOF, suspend and resume, low-speed, hubs, isochronous and
-//! interrupt endpoints (the CDC notification endpoint is never polled), and
-//! transmission errors.
+//! Suspend and resume (USB 2.0 §7.1.7.6 and 7): [`UsbHost::suspend`] stops the
+//! traffic; after 3 ms of idle bus the device suspends (`SIE_STATUS.SUSPENDED`);
+//! [`UsbHost::resume`] drives resume for 20 ms, then the device sees it
+//! (`SIE_STATUS.RESUME`) and the traffic goes on.
+//!
+//! Not modelled: SOF, low-speed, hubs, isochronous and interrupt endpoints (the
+//! CDC notification endpoint is never polled), transmission errors, and remote
+//! wakeup.
 
 use std::collections::VecDeque;
 
@@ -29,6 +34,10 @@ const RECOVERY_US: u64 = 10_000;
 const SET_ADDRESS_US: u64 = 2_000;
 /// A device must finish a request in 5 s (USB 2.0 §9.2.6.1).
 const REQUEST_US: u64 = 5_000_000;
+/// A device suspends after 3 ms of idle bus (§7.1.7.6); a host drives resume for at least
+/// 20 ms (§7.1.7.7, TDRSMDN).
+const IDLE_TO_SUSPEND_US: u64 = 3_000;
+const RESUME_US: u64 = 20_000;
 
 const ADDRESS: u8 = 1;
 
@@ -67,6 +76,15 @@ enum State {
         deadline: u64,
     },
     Configured,
+    /// The host stopped the traffic at `since`; the device has seen the suspend (`flagged`).
+    Suspended {
+        since: u64,
+        flagged: bool,
+    },
+    /// The host drives resume until `until`.
+    Resuming {
+        until: u64,
+    },
     Failed,
 }
 
@@ -116,6 +134,32 @@ impl UsbHost {
     }
 
     /// The serial port is open: enumerated, configured, DTR raised.
+    /// Stop the traffic, as a computer going to sleep does: the device suspends 3 ms later.
+    /// Only a configured port suspends; otherwise nothing changes.
+    pub fn suspend(&mut self) {
+        if self.state == State::Configured {
+            self.state = State::Suspended {
+                since: self.cycles,
+                flagged: false,
+            };
+        }
+    }
+
+    /// Wake a suspended port: resume driven for 20 ms, then the device sees it and the traffic
+    /// goes on. Otherwise nothing changes.
+    pub fn resume(&mut self, sys_hz: u64) {
+        if let State::Suspended { .. } = self.state {
+            self.state = State::Resuming {
+                until: self.cycles + RESUME_US * (sys_hz / 1_000_000),
+            };
+        }
+    }
+
+    /// The port is suspended or resuming.
+    pub fn suspended(&self) -> bool {
+        matches!(self.state, State::Suspended { .. } | State::Resuming { .. })
+    }
+
     pub fn configured(&self) -> bool {
         self.state == State::Configured
     }
@@ -222,7 +266,25 @@ impl UsbHost {
                     self.bulk(usb);
                 }
             }
-            State::Debounce { .. } | State::Reset { .. } | State::Failed => {}
+            State::Suspended {
+                since,
+                flagged: false,
+            } if self.cycles >= since + IDLE_TO_SUSPEND_US * us => {
+                usb.enter_suspend();
+                self.state = State::Suspended {
+                    since,
+                    flagged: true,
+                };
+            }
+            State::Resuming { until } if self.cycles >= until => {
+                usb.host_resume();
+                self.state = State::Configured;
+            }
+            State::Debounce { .. }
+            | State::Reset { .. }
+            | State::Suspended { .. }
+            | State::Resuming { .. }
+            | State::Failed => {}
         }
     }
 

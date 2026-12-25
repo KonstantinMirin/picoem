@@ -374,7 +374,7 @@ mod usb {
         );
         assert!(d.emu.usb_host().unwrap().suspended());
 
-        d.emu.usb_host().unwrap().resume(150_000_000);
+        d.emu.usb_host().unwrap().resume();
         let woken = d.emu.cycles();
         d.wait(SIE_STATUS, RESUME);
         let at = d.emu.cycles() - woken;

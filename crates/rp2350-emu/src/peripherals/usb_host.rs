@@ -81,9 +81,9 @@ enum State {
         since: u64,
         flagged: bool,
     },
-    /// The host drives resume until `until`.
+    /// The host drives resume, from `since`.
     Resuming {
-        until: u64,
+        since: u64,
     },
     Failed,
 }
@@ -147,11 +147,9 @@ impl UsbHost {
 
     /// Wake a suspended port: resume driven for 20 ms, then the device sees it and the traffic
     /// goes on. Otherwise nothing changes.
-    pub fn resume(&mut self, sys_hz: u64) {
+    pub fn resume(&mut self) {
         if let State::Suspended { .. } = self.state {
-            self.state = State::Resuming {
-                until: self.cycles + RESUME_US * (sys_hz / 1_000_000),
-            };
+            self.state = State::Resuming { since: self.cycles };
         }
     }
 
@@ -276,7 +274,7 @@ impl UsbHost {
                     flagged: true,
                 };
             }
-            State::Resuming { until } if self.cycles >= until => {
+            State::Resuming { since } if self.cycles >= since + RESUME_US * us => {
                 usb.host_resume();
                 self.state = State::Configured;
             }

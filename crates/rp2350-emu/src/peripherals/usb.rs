@@ -330,6 +330,15 @@ impl UsbCtrl {
         self.sie_status |= STATUS_SUSPENDED;
     }
 
+    /// Whether `SIE_STATUS.SUSPENDED` and `SIE_STATUS.RESUME` are still set: firmware takes each
+    /// event by writing its bit clear.
+    pub(crate) fn suspend_resume_pending(&self) -> (bool, bool) {
+        (
+            self.sie_status & STATUS_SUSPENDED != 0,
+            self.sie_status & STATUS_RESUME != 0,
+        )
+    }
+
     /// The host has signalled resume (USB 2.0 §7.1.7.7): `SIE_STATUS.RESUME`, reported by
     /// `INTR.DEV_RESUME_FROM_HOST` until firmware writes the bit to clear it.
     pub(crate) fn host_resume(&mut self) {

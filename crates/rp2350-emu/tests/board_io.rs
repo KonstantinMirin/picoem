@@ -358,7 +358,19 @@ mod usb {
             "suspended at {at} cycles"
         );
         assert_ne!(d.emu.mmio_read32(INTR) & DEV_SUSPEND, 0);
+        assert_eq!(d.emu.usb_host().unwrap().suspend_taken_cycles(), None);
+        // Taken a millisecond after it was told.
+        let told = d.emu.cycles();
+        while d.emu.cycles() < told + ms(1) {
+            d.emu.step().unwrap();
+        }
         d.emu.mmio_write32(SIE_STATUS, SUSPENDED);
+        d.emu.step().unwrap();
+        let taken = d.emu.usb_host().unwrap().suspend_taken_cycles().unwrap();
+        assert!(
+            (ms(1)..ms(1) + 100).contains(&taken),
+            "taken after {taken} cycles"
+        );
         assert_eq!(
             d.emu.mmio_read32(INTR) & DEV_SUSPEND,
             0,
@@ -383,7 +395,10 @@ mod usb {
             "resumed at {at} cycles"
         );
         assert_ne!(d.emu.mmio_read32(INTR) & DEV_RESUME_FROM_HOST, 0);
+        assert_eq!(d.emu.usb_host().unwrap().resume_taken_cycles(), None);
         d.emu.mmio_write32(SIE_STATUS, RESUME);
+        d.emu.step().unwrap();
+        assert!(d.emu.usb_host().unwrap().resume_taken_cycles().unwrap() < 100);
         assert_eq!(d.emu.mmio_read32(INTR) & DEV_RESUME_FROM_HOST, 0);
         assert!(!d.emu.usb_host().unwrap().suspended());
         // The packet sent while suspended arrives now.

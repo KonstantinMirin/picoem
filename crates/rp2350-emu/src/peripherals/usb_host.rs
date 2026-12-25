@@ -108,6 +108,12 @@ pub struct UsbHost {
     to_device: VecDeque<u8>,
     from_device: Vec<u8>,
     error: Option<String>,
+    /// When the device was told of the latest suspend and of the latest resume, and how many
+    /// cycles later its firmware took each (wrote the status bit clear).
+    suspend_told: Option<u64>,
+    suspend_taken: Option<u64>,
+    resume_told: Option<u64>,
+    resume_taken: Option<u64>,
 }
 
 impl UsbHost {
@@ -130,6 +136,10 @@ impl UsbHost {
             to_device: VecDeque::new(),
             from_device: Vec::new(),
             error: None,
+            suspend_told: None,
+            suspend_taken: None,
+            resume_told: None,
+            resume_taken: None,
         }
     }
 
@@ -138,6 +148,8 @@ impl UsbHost {
     /// Only a configured port suspends; otherwise nothing changes.
     pub fn suspend(&mut self) {
         if self.state == State::Configured {
+            (self.suspend_told, self.suspend_taken) = (None, None);
+            (self.resume_told, self.resume_taken) = (None, None);
             self.state = State::Suspended {
                 since: self.cycles,
                 flagged: false,
@@ -151,6 +163,17 @@ impl UsbHost {
         if let State::Suspended { .. } = self.state {
             self.state = State::Resuming { since: self.cycles };
         }
+    }
+
+    /// How many cycles after the device was told of the latest suspend its firmware took it
+    /// (wrote `SIE_STATUS.SUSPENDED` clear); None: not told, or not taken yet.
+    pub fn suspend_taken_cycles(&self) -> Option<u64> {
+        self.suspend_taken
+    }
+
+    /// The same for the latest resume (`SIE_STATUS.RESUME`).
+    pub fn resume_taken_cycles(&self) -> Option<u64> {
+        self.resume_taken
     }
 
     /// The port is suspended or resuming.
@@ -215,6 +238,13 @@ impl UsbHost {
     /// Advance by `cycles` of a `clk_sys` running at `sys_hz`.
     pub(super) fn tick(&mut self, usb: &mut UsbCtrl, cycles: u32, sys_hz: u64) {
         self.cycles += u64::from(cycles);
+        let (suspended, resumed) = usb.suspend_resume_pending();
+        if let (Some(told), None, false) = (self.suspend_told, self.suspend_taken, suspended) {
+            self.suspend_taken = Some(self.cycles - told);
+        }
+        if let (Some(told), None, false) = (self.resume_told, self.resume_taken, resumed) {
+            self.resume_taken = Some(self.cycles - told);
+        }
         let us = sys_hz / 1_000_000;
         if !usb.attached() {
             if self.state != State::Detached {
@@ -269,6 +299,7 @@ impl UsbHost {
                 flagged: false,
             } if self.cycles >= since + IDLE_TO_SUSPEND_US * us => {
                 usb.enter_suspend();
+                self.suspend_told = Some(self.cycles);
                 self.state = State::Suspended {
                     since,
                     flagged: true,
@@ -276,6 +307,7 @@ impl UsbHost {
             }
             State::Resuming { since } if self.cycles >= since + RESUME_US * us => {
                 usb.host_resume();
+                self.resume_told = Some(self.cycles);
                 self.state = State::Configured;
             }
             State::Debounce { .. }

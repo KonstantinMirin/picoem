@@ -1743,6 +1743,16 @@ impl Emulator {
         self.with_i2c(bus, |i2c| i2c.set_scl_held_low(held));
     }
 
+    /// Hold I2C`bus`'s SDA low from outside (a target stuck mid-byte, a shorted line), the timed
+    /// master behaving as `held` says ([`peripherals::i2c::SdaHeld`]: the datasheet leaves it
+    /// open), or let go (`None`).
+    ///
+    /// # Panics
+    /// If `bus` is not 0 or 1.
+    pub fn hold_i2c_sda_low(&mut self, bus: usize, held: Option<peripherals::i2c::SdaHeld>) {
+        self.with_i2c(bus, |i2c| i2c.set_sda_held_low(held));
+    }
+
     /// Run `f` on I2C instance `bus`, wherever it lives (the Serial bus,
     /// or the threaded runtime once promoted).
     fn with_i2c<R>(

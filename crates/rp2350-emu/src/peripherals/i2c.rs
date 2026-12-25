@@ -166,6 +166,8 @@ pub mod abrt {
     pub const ABRT_TXDATA_NOACK: u32 = 1 << 3;
     /// A master command with `IC_CON.MASTER_MODE` = 0.
     pub const ABRT_MASTER_DIS: u32 = 1 << 11;
+    /// The master lost arbitration (§12.2.8; Table 1138 ARB_LOST).
+    pub const ARB_LOST: u32 = 1 << 12;
     /// Transfer abort requested through `IC_ENABLE.ABORT`.
     pub const ABRT_USER_ABRT: u32 = 1 << 16;
     /// `TX_FLUSH_CNT`, bits 31:23: TX FIFO commands flushed by the abort.
@@ -224,6 +226,24 @@ impl SclTiming {
     }
 }
 
+/// What the timed master does while something outside holds SDA low
+/// ([`I2cRegs::set_sda_held_low`]). The datasheet doesn't settle it: §12.2.6.1 describes a START
+/// from an idle bus, and "Slaves do not participate in the arbitration process" (§12.2.8), so a
+/// target holding SDA low is neither; the RP2350 has no SDA stuck-at-low detection (§12.2.13's
+/// registers are absent from §12.2.17), so nothing times out or recovers by itself. Each mode is
+/// one reading; a firmware should be safe under both. Either acts from the master's next START:
+/// a transfer already past it finishes as on a free bus.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdaHeld {
+    /// The master waits for a bus it never sees free: no progress, as with SCL held.
+    Stall,
+    /// The master starts and loses arbitration at the first 1 it drives (§12.2.8): it reads SDA
+    /// low, stops driving SCL and SDA, raises TX_ABRT with ARB_LOST, flushes both FIFOs (Table
+    /// 1119), and issues no STOP. Each later transfer loses the same way. A general call (address
+    /// byte 0) is lost at the end of its acknowledge bit, not followed bit by bit further.
+    LoseArbitration,
+}
+
 /// The timed master's position on the bus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Seg {
@@ -244,6 +264,8 @@ enum Seg {
     RestartSetup,
     /// STOP: SCL low, rise, tSU;STO.
     StopSetup,
+    /// Driving a 1 with SDA held low: arbitration is lost when SCL is high (§12.2.8).
+    Lost,
 }
 
 /// State of the timed master (unused by the zero-time model).
@@ -310,6 +332,9 @@ pub struct I2cRegs {
     /// makes no progress until it lets go, as DW_apb_i2c with its SCL stuck-low timeout off.
     /// Host configuration.
     scl_held_low: bool,
+    /// Something outside holds SDA low, and what the master does about it ([`SdaHeld`]). Host
+    /// configuration.
+    sda_held_low: Option<SdaHeld>,
     /// Attached targets by 7-bit address. Host configuration.
     targets: Vec<(u8, Box<dyn I2cTarget>)>,
     master: Master,
@@ -353,6 +378,7 @@ impl I2cRegs {
             timed: false,
             scl_rise_cycles: 0,
             scl_held_low: false,
+            sda_held_low: None,
             targets: Vec::new(),
             master: Master::default(),
         }
@@ -397,6 +423,11 @@ impl I2cRegs {
     /// stalls where it is.
     pub fn set_scl_held_low(&mut self, held: bool) {
         self.scl_held_low = held;
+    }
+
+    /// Hold SDA low from outside, the master behaving as `held` says, or let go (`None`).
+    pub fn set_sda_held_low(&mut self, held: Option<SdaHeld>) {
+        self.sda_held_low = held;
     }
 
     /// Attach `target` at the 7-bit `address`, replacing (and returning)
@@ -865,7 +896,7 @@ impl I2cRegs {
     /// 1112). `RESTART_DET` is a slave-mode interrupt (Table 1119) and
     /// stays clear; `START_DET` marks both kinds of START.
     pub fn tick(&mut self, cycles: u32, _clock_tree: &ClockTree, irqs: &mut u64) {
-        if self.timed && !self.scl_held_low {
+        if self.timed && !self.scl_held_low && self.sda_held_low != Some(SdaHeld::Stall) {
             self.run(cycles as u64);
             self.update_levels();
         }
@@ -1125,7 +1156,22 @@ impl I2cRegs {
     fn finish(&mut self, seg: Seg) {
         let t = self.scl_timing();
         match seg {
-            Seg::StartHold => self.enter(Seg::AddrBits, 8 * t.bit()),
+            Seg::StartHold => {
+                let ten_bit = (self.con & IC_CON_10BIT_ADDR_MASTER) != 0;
+                // 10-bit addressing's first byte starts 11110: its first bit is a 1.
+                let byte = if ten_bit {
+                    0x80
+                } else {
+                    ((self.tar & 0x7F) << 1) | u32::from(self.master.read)
+                };
+                match (self.sda_held_low, byte.leading_zeros().checked_sub(24)) {
+                    (Some(SdaHeld::LoseArbitration), Some(zeros)) if zeros < 8 => {
+                        self.enter(Seg::Lost, u64::from(zeros) * t.bit() + t.low + t.rise)
+                    }
+                    _ => self.enter(Seg::AddrBits, 8 * t.bit()),
+                }
+            }
+            Seg::AddrBits if self.sda_held_low.is_some() => self.enter(Seg::Lost, t.bit()),
             Seg::AddrBits => {
                 let ten_bit = (self.con & IC_CON_10BIT_ADDR_MASTER) != 0;
                 let address = (self.tar & 0x7F) as u8;
@@ -1196,6 +1242,19 @@ impl I2cRegs {
                 self.master.remaining = 0;
                 self.master.in_flight = false;
                 self.master.bus_free = t.buf;
+                if self.master.user_abort {
+                    self.finish_user_abort();
+                }
+                if !self.is_enabled() {
+                    self.ic_en_low();
+                }
+            }
+            Seg::Lost => {
+                self.raw_intr_stat |= INT_TX_ABRT;
+                self.flush_for_abort(abrt::ARB_LOST);
+                self.master.seg = None;
+                self.master.remaining = 0;
+                self.master.target = None;
                 if self.master.user_abort {
                     self.finish_user_abort();
                 }

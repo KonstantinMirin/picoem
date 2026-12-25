@@ -23,9 +23,16 @@
 //! `SIE_STATUS.RX_TIMEOUT`, and sends the same buffer again). The host retries the transaction in
 //! a later slot; after three errors in a row on one transaction it gives up and the port fails.
 //!
+//! [`UsbHost::lose_handshakes`] loses the next bulk transactions' handshakes instead (§8.6.4):
+//! an OUT's ACK lost on its way to the host, which sends the packet again with the same toggle
+//! (the device acknowledges the repeat and drops it, `SIE_STATUS.DATA_SEQ_ERROR`); an IN's ACK
+//! lost on its way to the device, which times out and sends the same data again (the host drops
+//! the repeat by its toggle and acknowledges it). A lost OUT handshake is an error to the host and
+//! counts toward the three.
+//!
 //! Not modelled: SOF, low-speed, hubs, isochronous and interrupt endpoints (the
-//! CDC notification endpoint is never polled), errors in tokens and handshakes, and remote
-//! wakeup.
+//! CDC notification endpoint is never polled), corrupted tokens (a device ignores them, as it
+//! does a corrupted OUT), and remote wakeup.
 
 use std::collections::VecDeque;
 
@@ -127,6 +134,8 @@ pub struct UsbHost {
     corrupt: u32,
     strikes: [u32; 2],
     retries: u64,
+    /// Bulk handshakes still to lose.
+    lose: u32,
 }
 
 impl UsbHost {
@@ -156,6 +165,7 @@ impl UsbHost {
             corrupt: 0,
             strikes: [0; 2],
             retries: 0,
+            lose: 0,
         }
     }
 
@@ -197,6 +207,11 @@ impl UsbHost {
         self.corrupt += n;
     }
 
+    /// Lose the handshakes of the next `n` bulk transactions that would succeed (module docs).
+    pub fn lose_handshakes(&mut self, n: u32) {
+        self.lose += n;
+    }
+
     /// The bulk transactions retried after an error so far.
     pub fn retries(&self) -> u64 {
         self.retries
@@ -205,7 +220,6 @@ impl UsbHost {
     /// One more error on the current transaction of direction `dir` (0 OUT, 1 IN): retried, or
     /// given up at the third.
     fn strike(&mut self, dir: usize) {
-        self.corrupt -= 1;
         self.strikes[dir] += 1;
         if self.strikes[dir] >= STRIKES {
             let name = ["OUT", "IN"][dir];
@@ -514,19 +528,38 @@ impl UsbHost {
         if self.out_turn && !self.to_device.is_empty() {
             if self.corrupt > 0 {
                 usb.corrupt_out();
+                self.corrupt -= 1;
                 self.strike(0);
                 return;
             }
             let n = self.to_device.len().min(64);
             let packet: Vec<u8> = self.to_device.iter().take(n).copied().collect();
             if usb.put_out(self.address, self.bulk_out, self.out_toggle, &packet) == OutReply::Ack {
+                if self.lose > 0 {
+                    // The device took it; its ACK never arrived: sent again in a later slot.
+                    self.lose -= 1;
+                    self.strike(0);
+                    return;
+                }
                 self.to_device.drain(..n);
                 self.out_toggle = !self.out_toggle;
                 self.strikes[0] = 0;
             }
         } else if self.corrupt > 0 {
             if let InReply::Data { .. } = usb.take_in_unacknowledged(self.address, self.bulk_in) {
+                self.corrupt -= 1;
                 self.strike(1);
+            }
+        } else if self.lose > 0 {
+            // The host takes the data and acknowledges it; the ACK never reaches the device.
+            if let InReply::Data { pid, bytes } =
+                usb.take_in_unacknowledged(self.address, self.bulk_in)
+            {
+                self.lose -= 1;
+                if pid == self.in_toggle {
+                    self.in_toggle = !self.in_toggle;
+                    self.from_device.extend(bytes);
+                }
             }
         } else if let InReply::Data { pid, bytes } = usb.take_in(self.address, self.bulk_in) {
             self.strikes[1] = 0;

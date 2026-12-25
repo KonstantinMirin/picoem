@@ -173,6 +173,7 @@ mod usb {
     const DEV_RESUME_FROM_HOST: u32 = 1 << 15;
     const CRC_ERROR: u32 = 1 << 24;
     const RX_TIMEOUT: u32 = 1 << 27;
+    const DATA_SEQ_ERROR: u32 = 1 << 31;
     const SETUP_REC: u32 = 1 << 17;
     const BUS_RESET: u32 = 1 << 19;
     const AVAILABLE: u32 = 1 << 10;
@@ -464,6 +465,48 @@ mod usb {
             Some("bulk OUT: 3 errors in a row, given up")
         );
         assert!(!d.emu.usb_host().unwrap().configured());
+    }
+
+    /// USB 2.0 8.6.4: a lost handshake makes the sender repeat itself, and the toggle drops the
+    /// repeat: an OUT whose ACK is lost reaches the device once (the repeat flagged
+    /// DATA_SEQ_ERROR and acknowledged), an IN whose ACK is lost reaches the host once.
+    #[test]
+    fn lost_handshakes_repeat_and_the_toggle_drops_the_repeat() {
+        let mut d = Device::new();
+        d.enumerate();
+        let out = DPRAM + 0x80 + 8 * 3 + 4;
+        d.emu.usb_host().unwrap().lose_handshakes(1);
+        d.emu.usb_host().unwrap().send(b"abc");
+        assert_eq!(d.transfer(3, true, 64) & 0x3FF, 3);
+        assert_eq!(d.bytes(0x180, 3), b"abc");
+        // Ready for the next packet, DATA1: the repeat of DATA0 comes first, and is dropped.
+        d.emu.mmio_write32(out, 64 | DATA1 | AVAILABLE);
+        d.wait(SIE_STATUS, DATA_SEQ_ERROR);
+        assert_ne!(
+            d.emu.mmio_read32(out) & AVAILABLE,
+            0,
+            "the repeat doesn't take the buffer"
+        );
+        d.emu.mmio_write32(SIE_STATUS, DATA_SEQ_ERROR);
+        d.emu.usb_host().unwrap().send(b"de");
+        d.wait(BUFF_STATUS, 1 << 7);
+        d.emu.mmio_write32(BUFF_STATUS, 1 << 7);
+        assert_eq!(d.emu.mmio_read32(out) & 0x3FF, 2);
+        assert_eq!(d.bytes(0x180, 2), b"de", "then the next packet");
+
+        d.emu.usb_host().unwrap().lose_handshakes(1);
+        d.fill(0x1C0, b"xyz");
+        let at = DPRAM + 0x80 + 8 * 2;
+        d.emu.mmio_write32(at, FULL | 3 | AVAILABLE);
+        d.wait(SIE_STATUS, RX_TIMEOUT);
+        assert_ne!(
+            d.emu.mmio_read32(at) & AVAILABLE,
+            0,
+            "no ACK: kept to send again"
+        );
+        d.wait(BUFF_STATUS, 1 << 4);
+        assert_eq!(d.emu.usb_host().unwrap().take(), b"xyz", "once");
+        assert!(d.emu.usb_host().unwrap().error().is_none());
     }
 
     #[test]

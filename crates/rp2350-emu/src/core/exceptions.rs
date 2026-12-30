@@ -80,7 +80,7 @@ impl CortexM33 {
         self.exclusive_address = None;
 
         if exc_num == 3 && self.regs.ipsr() == 3 {
-            self.atomics.set_halted(self.core_id as usize);
+            self.lock_up();
             return 0;
         }
         // Plain instructions (PUSH, POP, SUB SP, ADD SP) update r[13]
@@ -194,6 +194,18 @@ impl CortexM33 {
             self.regs.msp = frame_sp;
         }
 
+        self.enter_handler(exc_num, had_fp, use_psp, bus)
+    }
+
+    /// The end of an exception's entry, the stack settled: EXC_RETURN in LR,
+    /// the vector fetched, handler mode. Returns the entry's cycle cost.
+    fn enter_handler<B: CoreBus>(
+        &mut self,
+        exc_num: u16,
+        had_fp: bool,
+        use_psp: bool,
+        bus: &mut B,
+    ) -> u32 {
         // FIXME(trustzone): these values don't encode the S bit — NS exceptions will claim Secure return
         // Set LR to EXC_RETURN (Armv8-M, non-secure). Bit [4] = FType: 0
         // means an FP frame is present (so 0xFFFF_FFE_) and 1 means no FP
@@ -236,6 +248,72 @@ impl CortexM33 {
         );
 
         12
+    }
+
+    /// Take exception `exc_num`: `enter_exception`, and what follows when its
+    /// frame doesn't fit above the stack limit. Left at that, the core would
+    /// stand where it was having spent no cycles, and meet the same limit
+    /// again without end.
+    ///
+    /// As QEMU v9.2.0 (ae35f033) does it, target/arm/tcg/m_helper.c
+    /// `v7m_push_stack`: "Stack limit failure: set SP to the limit value, and
+    /// generate STKOF UsageFault. Stack pushes below the limit must not be
+    /// performed." The UsageFault escalates to HardFault if it is disabled or
+    /// can't preempt, and with HardFault no higher than the running priority
+    /// the core locks up (hw/intc/armv7m_nvic.c, "This is a Lockup
+    /// condition"). An exception from an interrupt line, NMI, PendSV or
+    /// SysTick stays pending behind the fault.
+    ///
+    /// Not modelled: of the exception and the fault, the fault is taken even
+    /// where the exception has the higher priority (an NMI, or an interrupt
+    /// above an enabled UsageFault).
+    pub(crate) fn take_exception<B: CoreBus>(&mut self, exc_num: u16, bus: &mut B) -> u32 {
+        self.pending_fault = None;
+        let cycles = self.enter_exception(exc_num, bus);
+        if self.pending_fault.take().is_none() {
+            return cycles; // entered, or locked up
+        }
+        match exc_num {
+            2 => self.ppb.icsr |= crate::bus::ppb::ICSR_NMIPENDSET,
+            14 => self.ppb.icsr |= crate::bus::ppb::ICSR_PENDSVSET,
+            15 => self.ppb.icsr |= crate::bus::ppb::ICSR_PENDSTSET,
+            16.. => {
+                let irq = exc_num - 16;
+                if let Some(word) = self.ppb.nvic_ispr.get((irq / 32) as usize) {
+                    word.fetch_or(1 << (irq % 32), Ordering::Relaxed);
+                }
+                self.ppb.clear_active(exc_num);
+            }
+            _ => {}
+        }
+        let enabled = self.ppb.shcsr & (1 << 18) != 0; // USGFAULTENA
+        let fault = if enabled && self.can_preempt(6) {
+            6
+        } else {
+            self.ppb.hfsr |= 1 << 30; // FORCED
+            if !self.can_preempt(3) {
+                self.lock_up();
+                return 0;
+            }
+            3
+        };
+        let had_fp = self.regs.control & CONTROL_FPCA != 0;
+        let use_psp = !self.regs.in_handler_mode() && self.regs.active_sp_is_psp();
+        if use_psp {
+            self.regs.psp = self.regs.psplim;
+        } else {
+            self.regs.msp = self.regs.msplim;
+        }
+        self.enter_handler(fault, had_fp, use_psp, bus)
+    }
+
+    /// Lockup: the core stops until it is reset; no interrupt wakes it. Its PC
+    /// is left at the instruction it last ran, the one that faulted, for
+    /// whoever looks (the part's reads 0xEFFF_FFFE).
+    fn lock_up(&mut self) {
+        self.locked_up = true;
+        self.regs.set_pc(self.current_instr_addr);
+        self.atomics.set_halted(self.core_id as usize);
     }
 
     // --- Exception return ---
@@ -613,7 +691,7 @@ impl CortexM33 {
         // No preempt check — NMI preempts unconditionally per ARMv8-M.
         if icsr & crate::bus::ppb::ICSR_NMIPENDSET != 0 {
             self.ppb.icsr &= !crate::bus::ppb::ICSR_NMIPENDSET;
-            return Some(self.enter_exception(2, bus));
+            return Some(self.take_exception(2, bus));
         }
 
         // Collect the three remaining candidate exceptions and pick the
@@ -687,7 +765,7 @@ impl CortexM33 {
                 self.ppb.set_irq_active(irq as u32);
             }
         }
-        Some(self.enter_exception(candidate, bus))
+        Some(self.take_exception(candidate, bus))
     }
 
     // --- Fault delivery ---
@@ -700,14 +778,14 @@ impl CortexM33 {
                 self.ppb.cfsr |= 1 << 16;
                 if self.ppb.shcsr & (1 << 18) != 0 {
                     // USGFAULTENA
-                    self.enter_exception(6, bus)
+                    self.take_exception(6, bus)
                 } else {
                     info!(
                         pc = format_args!("{:#010x}", self.current_instr_addr),
                         "HardFault escalation from UsageFault",
                     );
                     self.ppb.hfsr |= 1 << 30; // FORCED
-                    self.enter_exception(3, bus) // escalate to HardFault
+                    self.take_exception(3, bus) // escalate to HardFault
                 }
             }
             Fault::MemManage => {
@@ -716,14 +794,14 @@ impl CortexM33 {
                 self.ppb.cfsr |= 1 << 1;
                 if self.ppb.shcsr & (1 << 16) != 0 {
                     // MEMFAULTENA
-                    self.enter_exception(4, bus)
+                    self.take_exception(4, bus)
                 } else {
                     info!(
                         pc = format_args!("{:#010x}", self.current_instr_addr),
                         "HardFault escalation from MemManage",
                     );
                     self.ppb.hfsr |= 1 << 30; // FORCED
-                    self.enter_exception(3, bus) // escalate to HardFault
+                    self.take_exception(3, bus) // escalate to HardFault
                 }
             }
             // NMI (exception #2) has priority -2. ARMv8-M §B3.4.1 escalation:
@@ -748,9 +826,9 @@ impl CortexM33 {
                         "HardFault escalation from NMI-in-NMI",
                     );
                     self.ppb.hfsr |= 1 << 30; // FORCED
-                    self.enter_exception(3, bus)
+                    self.take_exception(3, bus)
                 } else {
-                    self.enter_exception(2, bus)
+                    self.take_exception(2, bus)
                 }
             }
         }

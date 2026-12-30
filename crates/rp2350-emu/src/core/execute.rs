@@ -974,7 +974,7 @@ impl CortexM33 {
             }
             0xF => {
                 // SVC — enter exception 11
-                self.enter_exception(11, bus)
+                self.take_exception(11, bus)
             }
             _ => {
                 // Conditional branch

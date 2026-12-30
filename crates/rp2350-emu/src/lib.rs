@@ -1293,7 +1293,7 @@ impl Emulator {
                     // WFI wake: enabled pending IRQ clears WFI sleep.
                     // The peek is non-consuming; the next step() will
                     // merge via `take_irq_pending`.
-                    if self.bus.atomics.is_halted(i) {
+                    if self.bus.atomics.is_halted(i) && !arm[i].locked_up {
                         let pending = self.bus.atomics.irq_pending_load(i);
                         if pending != 0 && arm[i].ppb.any_pending_enabled(pending) {
                             self.bus.atomics.clear_halted(i);

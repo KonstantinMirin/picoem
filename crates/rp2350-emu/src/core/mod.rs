@@ -266,6 +266,8 @@ pub struct CortexM33 {
     pub(crate) it_state: u8,
     /// Pending synchronous fault from the most recent instruction.
     pub(crate) pending_fault: Option<Fault>,
+    /// Locked up (`is_locked_up`): halted, and not by WFI.
+    pub(crate) locked_up: bool,
     /// DCP (CP4/5) half-word register file. Eight double-precision slots
     /// (indexed 0..7), each made of two 32-bit halves: half A (low) at
     /// index `d*2`, half B (high) at index `d*2 + 1`. Layout matches
@@ -394,6 +396,7 @@ impl CortexM33 {
             current_instr_addr: 0,
             it_state: 0,
             pending_fault: None,
+            locked_up: false,
             dcp_halves: [0; 16],
             dcp_status: 0,
             secure: true,
@@ -502,14 +505,14 @@ impl CortexM33 {
             self.ppb.bfar = bus.bus_fault_addr(self.core_id);
             bus.clear_bus_fault(self.core_id);
             if busfault_ena {
-                cycles = self.enter_exception(5, bus);
+                cycles = self.take_exception(5, bus);
             } else {
                 info!(
                     pc = format_args!("{:#010x}", self.current_instr_addr),
                     "HardFault escalation from BusFault",
                 );
                 self.ppb.hfsr |= 1 << 30;
-                cycles = self.enter_exception(3, bus);
+                cycles = self.take_exception(3, bus);
             }
         }
 
@@ -598,14 +601,14 @@ impl CortexM33 {
             self.ppb.bfar = bus.bus_fault_addr(self.core_id);
             bus.clear_bus_fault(self.core_id);
             if busfault_ena {
-                cycles = self.enter_exception(5, bus);
+                cycles = self.take_exception(5, bus);
             } else {
                 info!(
                     pc = format_args!("{:#010x}", self.current_instr_addr),
                     "HardFault escalation from BusFault",
                 );
                 self.ppb.hfsr |= 1 << 30;
-                cycles = self.enter_exception(3, bus);
+                cycles = self.take_exception(3, bus);
             }
         }
 
@@ -782,7 +785,14 @@ impl CortexM33 {
     /// Resume a halted core. The caller must set PC, SP, and xpsr before
     /// calling this — wake() only clears the halted flag.
     pub fn wake(&mut self) {
+        self.locked_up = false;
         self.atomics.clear_halted(self.core_id as usize);
+    }
+
+    /// True if the core is locked up: it faulted where it can't take a
+    /// HardFault (in the HardFault or NMI handler), and stays halted.
+    pub fn is_locked_up(&self) -> bool {
+        self.locked_up
     }
 
     /// Returns `true` if the core is halted.

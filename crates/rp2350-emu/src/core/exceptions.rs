@@ -15,12 +15,12 @@ pub(crate) const CONTROL_FPCA: u32 = 1 << 2;
 /// Stage B introduced the FP-region contribution.
 const UFSR_STKOF: u32 = 1 << 20;
 
-/// CFSR.UFSR.INVPC (bit 17) — integrity check failure on EXC_RETURN.
+/// CFSR.UFSR.INVPC (bit 18) — integrity check failure on EXC_RETURN.
 /// Set by `exit_exception` on an FP-frame mismatch: either EXC_RETURN[4]=0
 /// claims an FP frame but no entry path ever reserved one (FPCAR=0 and
 /// LSPACT=0), or EXC_RETURN[4]=1 claims no FP frame but FPCCR.LSPACT=1 is
 /// still set from a lazy reserve at entry.
-const UFSR_INVPC: u32 = 1 << 17;
+const UFSR_INVPC: u32 = 1 << 18;
 
 impl CortexM33 {
     // --- EXC_RETURN detection ---

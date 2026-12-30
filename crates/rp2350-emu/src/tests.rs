@@ -19757,7 +19757,7 @@ mod stage7_exceptions_coverage {
         let cycles = cpu.exit_exception(exc_return, &mut bus);
         assert_eq!(cycles, 0);
         assert!(matches!(cpu.pending_fault, Some(Fault::UsageFault)));
-        assert_ne!(cpu.ppb.cfsr & (1 << 17), 0, "INVPC");
+        assert_ne!(cpu.ppb.cfsr & (1 << 18), 0, "INVPC");
     }
 
     #[test]
@@ -19768,7 +19768,7 @@ mod stage7_exceptions_coverage {
         // EXC_RETURN says no FP frame but LSPACT is outstanding.
         let exc_return = 0xFFFF_FFF9u32;
         let _ = cpu.exit_exception(exc_return, &mut bus);
-        assert_ne!(cpu.ppb.cfsr & (1 << 17), 0, "INVPC");
+        assert_ne!(cpu.ppb.cfsr & (1 << 18), 0, "INVPC");
     }
 
     // Normal exit with FP frame + LSPACT=1 (skip pop path).
@@ -24735,8 +24735,8 @@ mod stage2_exceptions_corecasecoverage {
         assert!(cycles > 0, "exit must succeed");
         assert!(cpu.pending_fault.is_none(), "no INVPC raised");
         // Confirm the integrity check went through to the eager-pop path
-        // (CFSR.UFSR.INVPC bit 17 must NOT be set).
-        assert_eq!(cpu.ppb.cfsr & (1 << 17), 0, "INVPC bit clear");
+        // (CFSR.UFSR.INVPC bit 18 must NOT be set).
+        assert_eq!(cpu.ppb.cfsr & (1 << 18), 0, "INVPC bit clear");
     }
 }
 

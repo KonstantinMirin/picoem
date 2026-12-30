@@ -498,9 +498,9 @@ fn fabricated_fp_exc_return_raises_usage_fault() {
     // The integrity check at exit must reject this.
     cpu.test_exit_exception(0xFFFF_FFE9, &mut bus);
 
-    // CFSR.UFSR.INVPC (bit 17).
+    // CFSR.UFSR.INVPC (bit 18).
     assert_ne!(
-        cpu.ppb.cfsr & (1 << 17),
+        cpu.ppb.cfsr & (1 << 18),
         0,
         "CFSR.UFSR.INVPC must be set on bogus FType=0 EXC_RETURN"
     );
@@ -545,9 +545,9 @@ fn exc_return_ftype1_with_lspact_mismatch() {
     // 4. Return with the fabricated value.
     cpu.test_exit_exception(fabricated, &mut bus);
 
-    // 5. UsageFault pending with CFSR.UFSR.INVPC (bit 17) set.
+    // 5. UsageFault pending with CFSR.UFSR.INVPC (bit 18) set.
     assert_ne!(
-        cpu.ppb.cfsr & (1 << 17),
+        cpu.ppb.cfsr & (1 << 18),
         0,
         "CFSR.UFSR.INVPC must be set on FType=1/LSPACT=1 mismatch"
     );

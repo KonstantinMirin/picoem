@@ -266,13 +266,19 @@ impl CortexM33 {
         //
         //   1. FType=0 (had_fp_frame) but no entry path ever reserved an FP
         //      frame — FPCAR=0 and LSPACT=0. LR was fabricated.
-        //   2. FType=1 (no_fp_frame) but FPCCR.LSPACT=1 — a lazy reservation
-        //      from entry is still outstanding, so the handler is returning
+        //   2. FType=1 (no_fp_frame) to thread mode but FPCCR.LSPACT=1 — a
+        //      lazy reservation from entry is still outstanding, so the
+        //      handler is returning
         //      with an EXC_RETURN that claims no FP context despite one
         //      being architecturally pending. Silently clearing LSPACT would
         //      leave FPCAR pointing at (potentially) stale stack memory, so
         //      the next thread-mode FP op would flush into that region.
         //      The spec-correct response is to catch the mismatch.
+        //
+        // Returning to handler mode, case 2 is an ordinary nested interrupt:
+        // it preempted a handler that has not touched the FPU, whose own
+        // reservation is the one outstanding. LSPACT stays set until that
+        // handler ends (Arm AN298), and is left alone here.
         //
         // Rationale for not silent-clearing: the integrity check catches the
         // handler bug; a silent clear would mask it and allow a stale-FPCAR
@@ -284,8 +290,9 @@ impl CortexM33 {
                 // Case 1: FType=0 but nothing reserved.
                 !lspact && self.ppb.fpcar == 0
             } else {
-                // Case 2: FType=1 but a lazy reservation is outstanding.
-                lspact
+                // Case 2: FType=1 but a lazy reservation is outstanding
+                // (EXC_RETURN[3]: the return is to thread mode).
+                lspact && exc_return & 0x8 != 0
             };
             if bogus {
                 self.ppb.cfsr |= UFSR_INVPC;

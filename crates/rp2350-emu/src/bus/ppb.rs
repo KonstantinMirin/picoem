@@ -647,6 +647,15 @@ impl Ppb {
         }
     }
 
+    /// True for the priority registers, which software may access a byte at a
+    /// time: NVIC_IPRn (Arm Cortex-M33 Devices Generic User Guide, 100235,
+    /// "Interrupt Priority Registers": word, halfword and byte accessible) and
+    /// SHPR1-3. CMSIS's `NVIC_SetPriority` and cortex-m's `set_priority`
+    /// write them so.
+    pub(crate) fn byte_accessible(addr: u32) -> bool {
+        matches!(addr & 0xFFFF, 0xE400..=0xE5EF | 0xED18..=0xED23)
+    }
+
     /// Clear the active bit for an exception. External IRQs (≥16) drop
     /// their NVIC_IABR bit here; system exceptions have no persistent
     /// active tracking outside ICSR/IPSR.

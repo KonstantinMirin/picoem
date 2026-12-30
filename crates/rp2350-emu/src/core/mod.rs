@@ -969,11 +969,17 @@ impl CortexM33 {
     pub(crate) fn bus_read8<B: CoreBus>(&mut self, addr: u32, bus: &mut B) -> u8 {
         self.counters.classify_access(addr, false);
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
-            // PPB registers are word-access-only; byte reads return 0.
+            // Byte-accessible registers (`Ppb::byte_accessible`) give their
+            // byte; the others are word-access-only and byte reads return 0.
+            let val = if Ppb::byte_accessible(addr) {
+                self.ppb.read32(addr & !3).to_le_bytes()[(addr & 3) as usize]
+            } else {
+                0
+            };
             if bus.mmio_trace_enabled() {
-                bus.emit_mmio_trace('R', 1, addr, 0, self.core_id);
+                bus.emit_mmio_trace('R', 1, addr, val as u32, self.core_id);
             }
-            0
+            val
         } else if Self::is_sio_local(addr) {
             // Matches the pre-Stage-3 `Bus::read8` 0xD path: read the
             // containing 32-bit SIO register and slice the byte.
@@ -994,7 +1000,14 @@ impl CortexM33 {
         // Phase 0b.2: see `bus_write32` for the monitor-invalidation rationale.
         self.did_write_this_quantum = true;
         if addr >> 28 == 0xE && !Bus::is_boot_ram(addr) {
-            // PPB registers are word-access-only; byte writes drop.
+            // Byte-accessible registers (`Ppb::byte_accessible`: the interrupt
+            // priorities, which CMSIS and cortex-m write a byte at a time)
+            // take the byte; the others are word-access-only and drop it.
+            if Ppb::byte_accessible(addr) {
+                let mut word = self.ppb.read32(addr & !3).to_le_bytes();
+                word[(addr & 3) as usize] = val;
+                self.ppb.write32(addr & !3, u32::from_le_bytes(word));
+            }
             if bus.mmio_trace_enabled() {
                 bus.emit_mmio_trace('W', 1, addr, val as u32, self.core_id);
             }

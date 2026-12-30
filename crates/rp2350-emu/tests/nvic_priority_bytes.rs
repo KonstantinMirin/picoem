@@ -148,3 +148,43 @@ fn an_interrupt_nested_in_a_handler_with_its_fp_save_outstanding_returns() {
     });
     assert_eq!(preempted, 1);
 }
+
+/// A handler that ends in `pop.w {r4-r11, pc}` returns to the interrupted code: the frame is
+/// popped from above the nine words, not from where they were.
+#[test]
+fn a_wide_pop_into_pc_returns_from_an_exception() {
+    let mut emu = EmulatorBuilder::new(Config::default())
+        .step_quantum(1)
+        .build()
+        .unwrap();
+    emu.load_image(VECTORS + 4 * (16 + 48), &(OUTER | 1).to_le_bytes());
+    // str r1, [r0] ; nop ; nop ; b .
+    emu.load_image(CODE, &[0x01, 0x60, 0x00, 0xBF, 0x00, 0xBF, 0xFE, 0xE7]);
+    // push.w {r4-r11, lr} ; movs r4, #9 ; adds r3, #1 ; pop.w {r4-r11, pc}
+    emu.load_image(
+        OUTER,
+        &[
+            0x2D, 0xE9, 0xF0, 0x4F, 0x09, 0x24, 0x01, 0x33, 0xBD, 0xE8, 0xF0, 0x8F,
+        ],
+    );
+    emu.core_mut(1).halt();
+    emu.mmio_write32(0xE000_ED08, VECTORS);
+    emu.mmio_write32(NVIC_ISER1, 1 << 16);
+    {
+        let core = emu.core_mut(0);
+        core.regs.r[13] = STACK;
+        core.regs.msp = STACK;
+        core.regs.r[15] = CODE;
+        core.regs.xpsr = 1 << 24;
+        core.regs.r[0] = 0xE000_E204;
+        core.regs.r[1] = 1 << 16;
+        core.regs.r[4] = 44;
+    }
+    for _ in 0..200 {
+        emu.step().unwrap();
+    }
+    let regs = &emu.core(0).regs;
+    assert_eq!(regs.xpsr & 0x1FF, 0, "back in thread mode");
+    assert_eq!((regs.r[13], regs.r[4]), (STACK, 44), "the stack and r4 as before");
+    assert_eq!(regs.r[15], CODE + 6, "at the closing b .");
+}

@@ -699,6 +699,9 @@ impl CortexM33 {
             _ => return self.thumb32_undefined(hw0, hw1, bus),
         };
 
+        // An EXC_RETURN loaded into PC returns once the instruction is done:
+        // the frame is popped from the written-back stack pointer.
+        let mut exc_return = None;
         bus.set_burst_mode(true);
         for i in 0..16 {
             if reglist & (1 << i) != 0 {
@@ -706,10 +709,10 @@ impl CortexM33 {
                     let val = self.bus_read32(addr, bus);
                     if i == 15 {
                         if Self::is_exc_return(val) {
-                            bus.set_burst_mode(false);
-                            return self.exit_exception(val, bus);
+                            exc_return = Some(val);
+                        } else {
+                            self.regs.set_pc(val & !1);
                         }
-                        self.regs.set_pc(val & !1);
                     } else {
                         self.regs.r[i] = val;
                     }
@@ -728,6 +731,9 @@ impl CortexM33 {
                 0b10 => self.regs.r[rn].wrapping_sub(count * 4), // DB: Rn - 4*count
                 _ => unreachable!(),
             };
+        }
+        if let Some(val) = exc_return {
+            return self.exit_exception(val, bus);
         }
 
         // Cost: 1 + N, plus 3 extra if PC was loaded

@@ -306,6 +306,11 @@ impl CortexM33 {
         };
         let cond_passed = self.regs.condition_passed(cond);
 
+        if cond_passed && self.breaks_stack_limit(hw0, hw1, is_wide) {
+            self.pending_fault = Some(super::Fault::StackLimit);
+            return 1;
+        }
+
         if is_pure {
             // Fast path: neither the fetch (handled by the cache) nor
             // the handler touches `bus.extra_wait_states`. The

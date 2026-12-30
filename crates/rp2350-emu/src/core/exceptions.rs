@@ -1,5 +1,6 @@
 use std::sync::atomic::Ordering;
 
+use super::execute_thumb32::{barrel_shift, extract_imm12, thumb_expand_imm};
 use tracing::{debug, info};
 
 use super::{CoreBus, CortexM33, Fault};
@@ -46,6 +47,89 @@ impl CortexM33 {
     /// Return address to stack during exception entry.
     /// Faults: return to faulting instruction (current_instr_addr) for retry.
     /// Calls (SVC) and async: return to next instruction (current PC).
+    /// Whether this instruction would move SP, or store through it with
+    /// writeback, below the stack limit: it then faults with nothing written
+    /// and SP unchanged. The forms are QEMU v9.2.0's (ae35f033,
+    /// target/arm/tcg/translate.c: `STREG_SP_CHECK`, and `v8m_stackcheck` in
+    /// `op_addr_ri_pre`, `op_addr_block_pre`; translate-vfp.c for VSTM and
+    /// VLDM): ADD and SUB of SP into SP, MOV into SP, and every load or store
+    /// that writes SP back, held to the lowest address it reaches.
+    pub(crate) fn breaks_stack_limit(&self, hw0: u16, hw1: u16, wide: bool) -> bool {
+        let limit = if self.regs.active_sp_is_psp() {
+            self.regs.psplim
+        } else {
+            self.regs.msplim
+        };
+        limit != 0
+            && self
+                .checked_sp(hw0, hw1, wide)
+                .is_some_and(|lowest| lowest < limit)
+    }
+
+    /// The value the stack limit is compared with, for the instructions it
+    /// applies to.
+    fn checked_sp(&self, hw0: u16, hw1: u16, wide: bool) -> Option<u32> {
+        let sp = self.regs.sp();
+        if !wide {
+            return match hw0 {
+                0xB000..=0xB07F => Some(sp.wrapping_add((hw0 as u32 & 0x7F) << 2)),
+                0xB080..=0xB0FF => Some(sp.wrapping_sub((hw0 as u32 & 0x7F) << 2)),
+                0xB400..=0xB5FF => Some(sp.wrapping_sub((hw0 & 0x1FF).count_ones() * 4)),
+                0xBC00..=0xBDFF => Some(sp), // POP
+                _ if hw0 & 0xFF87 == 0x4685 => Some(self.regs.r[(hw0 >> 3 & 0xF) as usize]),
+                _ if hw0 & 0xFF87 == 0x4485 => {
+                    Some(sp.wrapping_add(self.regs.r[(hw0 >> 3 & 0xF) as usize]))
+                }
+                _ => None,
+            };
+        }
+        let down = |by: u32, up: bool| Some(if up { sp } else { sp.wrapping_sub(by) });
+        let imm8 = hw1 as u32 & 0xFF;
+        // Loads and stores through SP that write it back.
+        if hw0 & 0xF == 13 {
+            let (w, up) = (hw0 & 0x20 != 0, hw0 & 0x80 != 0);
+            match hw0 >> 9 {
+                // LDM and STM, one of IA and DB; then LDRD and STRD.
+                0b111_0100 if hw0 & 0x40 == 0 => {
+                    let db = hw0 & 0x180 == 0x100;
+                    return w.then(|| down(hw1.count_ones() * 4, !db)).flatten();
+                }
+                0b111_0100 => return w.then(|| down(imm8 << 2, up)).flatten(),
+                // VLDM and VSTM.
+                0b111_0110 if hw1 >> 9 & 7 == 0b101 => {
+                    return w.then(|| down(imm8 << 2, up)).flatten();
+                }
+                // LDR and STR with an 8-bit offset.
+                0b111_1100 if hw0 & 0x80 == 0 && hw1 & 0x900 == 0x900 => {
+                    return down(imm8, hw1 & 0x200 != 0);
+                }
+                _ => {}
+            }
+        }
+        // Data processing into SP.
+        if hw1 >> 8 & 0xF != 13 || hw1 & 0x8000 != 0 {
+            return None;
+        }
+        let imm12 = extract_imm12(hw0, hw1);
+        // The i bit (10) is part of an immediate; S (4) makes no difference.
+        match hw0 & !0x410 {
+            0xF10D => return Some(sp.wrapping_add(thumb_expand_imm(imm12))),
+            0xF1AD => return Some(sp.wrapping_sub(thumb_expand_imm(imm12))),
+            0xF20D => return Some(sp.wrapping_add(imm12)),
+            0xF2AD => return Some(sp.wrapping_sub(imm12)),
+            _ => {}
+        }
+        let amount = (hw1 as u32 >> 10 & 0x1C) | (hw1 as u32 >> 6 & 3);
+        let rm = self.regs.r[(hw1 & 0xF) as usize];
+        let (shifted, _) = barrel_shift(rm, (hw1 >> 4 & 3) as u8, amount, self.regs.flag_c());
+        match hw0 & !0x10 {
+            0xEB0D => Some(sp.wrapping_add(shifted)),
+            0xEBAD => Some(sp.wrapping_sub(shifted)),
+            0xEA4F => Some(shifted),
+            _ => None,
+        }
+    }
+
     fn return_address(&self, exc_num: u16) -> u32 {
         match exc_num {
             // Synchronous faults (incl. escalated HardFault): retry the faulting instruction
@@ -773,9 +857,11 @@ impl CortexM33 {
     /// Deliver a pending fault. Returns cycle cost.
     pub(crate) fn deliver_fault<B: CoreBus>(&mut self, fault: Fault, bus: &mut B) -> u32 {
         match fault {
-            Fault::UsageFault => {
-                // Set UFSR.UNDEFINSTR (bit 16 of CFSR)
-                self.ppb.cfsr |= 1 << 16;
+            Fault::UsageFault | Fault::StackLimit => {
+                self.ppb.cfsr |= match fault {
+                    Fault::StackLimit => UFSR_STKOF,
+                    _ => 1 << 16, // UFSR.UNDEFINSTR
+                };
                 if self.ppb.shcsr & (1 << 18) != 0 {
                     // USGFAULTENA
                     self.take_exception(6, bus)

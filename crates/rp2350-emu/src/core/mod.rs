@@ -202,6 +202,8 @@ pub(crate) enum Fault {
     /// by the upstream step() path (no delivery-site re-check).
     Nmi,
     // BusFault is delivered via bus.bus_fault() flag, not this enum
+    /// An instruction would move SP below the stack limit (UFSR.STKOF).
+    StackLimit,
 }
 
 /// Per-core access counters for workload characterization (Phase 0a).

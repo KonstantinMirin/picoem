@@ -111,7 +111,7 @@ fn a_fault_in_the_hardfault_handler_locks_the_core_up_for_good() {
     assert!(emu.core(0).is_locked_up());
     assert_eq!(emu.core(0).regs.r[15], HARD_FAULT, "left where it faulted");
     // An interrupt wakes a core from WFI, not from a lockup.
-    emu.bus.assert_irq_core(0, 0);
+    emu.bus.assert_irq_shared(0);
     for _ in 0..50 {
         emu.step().unwrap();
     }

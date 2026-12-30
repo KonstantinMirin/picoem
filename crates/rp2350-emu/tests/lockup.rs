@@ -104,14 +104,19 @@ fn an_enabled_usagefault_takes_the_overflow() {
 fn a_fault_in_the_hardfault_handler_locks_the_core_up_for_good() {
     let mut emu = board(UNDEFINED, UNDEFINED);
     emu.core_mut(0).regs.msplim = 0;
-    emu.mmio_write32(0xE000_E100, 1);
+    emu.mmio_write32(0xE000_E100, 1 << 8); // NVIC_ISER0: PWM_IRQ_WRAP_0
     for _ in 0..50 {
         emu.step().unwrap();
     }
     assert!(emu.core(0).is_locked_up());
     assert_eq!(emu.core(0).regs.r[15], HARD_FAULT, "left where it faulted");
-    // An interrupt wakes a core from WFI, not from a lockup.
-    emu.bus.assert_irq_shared(0);
+    // An interrupt wakes a core from WFI, not from a lockup: woken, this one would now spin,
+    // rather than fault again and look as if it had never woken.
+    let spin: Vec<u8> = SPIN.iter().flat_map(|h| h.to_le_bytes()).collect();
+    emu.load_image(HARD_FAULT, &spin);
+    // Raised by a peripheral within the step, as on the part: PWM_IRQ_WRAP_0, forced.
+    emu.mmio_write32(0x400A_8000 + 0xF8, 1); // INTE0
+    emu.mmio_write32(0x400A_8000 + 0xFC, 1); // INTF0
     for _ in 0..50 {
         emu.step().unwrap();
     }

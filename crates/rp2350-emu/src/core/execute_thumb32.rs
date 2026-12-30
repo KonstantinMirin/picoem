@@ -1191,13 +1191,11 @@ impl CortexM33 {
                 self.regs.faultmask = val & 1;
             }
             // CONTROL — nPRIV, SPSEL; must sync SP around the switch.
-            // Per DDI0553 §B3.4.1, MSR cannot change FPCA (bit 2) — that bit
-            // is owned exclusively by fpu_execute / enter_exception /
-            // exit_exception. Preserve the current FPCA across the write.
+            // MSR writes FPCA (bit 2) too: an RP2350 (A2) reads it back 0
+            // after `msr control` with the bit clear, in handler mode.
             20 => {
                 self.regs.sync_sp_to_banked();
-                let preserved_fpca = self.regs.control & 0x4;
-                self.regs.control = (val & 0x3) | preserved_fpca;
+                self.regs.control = val & 0x7;
                 self.regs.sync_sp_from_banked();
             }
             // --- Non-Secure banked registers (ARMv8-M, SYSm bit 7 = NS) ---
@@ -1210,7 +1208,8 @@ impl CortexM33 {
             0x91 => self.regs.basepri_ns = val & 0xFF, // BASEPRI_NS
             0x93 => self.regs.faultmask_ns = val & 1,  // FAULTMASK_NS
             0x94 => {
-                // CONTROL_NS — same FPCA-preservation rule as Secure CONTROL.
+                // CONTROL_NS — FPCA preserved across the write (not measured
+                // on silicon, unlike Secure CONTROL above).
                 let preserved_fpca = self.regs.control_ns & 0x4;
                 self.regs.control_ns = (val & 0x3) | preserved_fpca;
             }

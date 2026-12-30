@@ -596,7 +596,11 @@ impl CortexM33 {
                 }
             }
         }
-        self.regs.control |= crate::core::exceptions::CONTROL_FPCA;
+        // With FPCCR.ASPEN = 0 the FP context is not tracked: an RP2350 (A2)
+        // reads FPCA 0 after an FP instruction then, 1 with ASPEN = 1.
+        if self.ppb.fpccr & crate::bus::ppb::FPCCR_ASPEN != 0 {
+            self.regs.control |= crate::core::exceptions::CONTROL_FPCA;
+        }
 
         if coproc == 11 {
             // A doubleword transfer (checked above), after the lazy FP save and FPCA like every

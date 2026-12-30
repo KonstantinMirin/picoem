@@ -676,37 +676,6 @@ already landed (5 of 10 oracle cases fixed, 5 improved-but-residual).
 Treat as a follow-up HLD for exception-entry cycle fidelity when the
 residual causes a firmware-observable timing bug.
 
-### `Ppb::systick_advance` — cvr→0 via subtraction is silent (bug 2)
-
-Separate systick bug discovered during the investigation. The
-`rem <= cvr` branch does `cvr -= rem` and, when the result is
-exactly 0, does NOT fire COUNTFLAG / pend the exception. Silicon
-fires on the transition to 0 regardless of whether it's reached by
-decrement or by a multi-cycle subtraction.
-
-**Scope:** one if-block in `systick_advance`:
-
-```rust
-if rem <= self.syst_cvr {
-    self.syst_cvr -= rem;
-    // TODO: if cvr==0 here, set COUNTFLAG + pend_systick (if TICKINT).
-    break;
-}
-```
-
-**Why deferred:** The fix is silicon-accurate in isolation but
-interacts with the cold-ISR cycle residual (HLD §9 Future Work:
-main instruction cycle model over-counts by ~3 cycles on EMU vs
-silicon). Applying it makes the `isr_tail_chain_pendsv_systick`
-scenario fire SysTick one EMU step earlier than silicon would,
-splitting the ISR oracle's unified +3 residual into +3 (cold) /
-−3 (tail-chain) — a worse oracle signal. Once the cold-ISR
-residual is closed, re-apply bug 2 fix to regain silicon semantics
-without signal degradation.
-
-Priority: low (latent, no current scenario exercises the rem=cvr
-boundary in a way that observably diverges from silicon).
-
 ## PicoGUS Integration — Stage 1 follow-ups
 
 Surfaced by the devils-advocate review of Stage 1 (XIP flash in

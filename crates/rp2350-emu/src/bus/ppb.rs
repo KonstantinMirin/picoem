@@ -795,61 +795,27 @@ impl Ppb {
             delta as u32
         };
 
-        // ARMv8-M §B11.2.1: when CVR is zero at the start of a tick, the
-        // counter loads RVR into CVR on that tick. No underflow pend fires
-        // on this reload — pending is only asserted on the decrement-to-0
-        // transition.
-        //
-        // Reached via two paths:
-        //   1. Counter just enabled while CVR was zero (firmware preamble
-        //      writes CVR=0 then CSR.ENABLE=1; see `isr_tail_chain_pendsv_
-        //      systick`).
-        //   2. Firmware wrote any value to CVR — hardware clears CVR to 0.
-        // After a natural underflow below we set cvr=RVR explicitly, so
-        // this path never handles the post-fire reload (which correctly
-        // folds cvr+1 cycles into the loop body below).
-        if rem > 0 && self.syst_cvr == 0 {
-            self.syst_cvr = self.syst_rvr & SYST_24BIT_MASK;
-            rem -= 1;
-            // RVR=0 edge: counter stays at 0 indefinitely — ARMv8-M
-            // §B11.2.1 describes the counter as stopped in that state.
+        // Armv8-M §B11.2.1: at zero, a tick loads RVR into CVR and pends
+        // nothing, whether CVR counted down to zero, was written (any write
+        // clears it), or was zero when the counter was enabled. The tick that
+        // takes CVR from 1 to 0 sets COUNTFLAG and pends the exception.
+        while rem > 0 {
             if self.syst_cvr == 0 {
-                return;
+                self.syst_cvr = self.syst_rvr & SYST_24BIT_MASK;
+                rem -= 1;
+                if self.syst_cvr == 0 {
+                    return; // RVR = 0: the counter stays stopped at 0
+                }
+                continue;
             }
-        }
-
-        loop {
-            if rem <= self.syst_cvr {
-                self.syst_cvr -= rem;
-                // Known gap (tech_debt.md): the decrement that transitions
-                // CVR exactly to 0 in this branch should fire per ARMv8-M
-                // §B11.2.1 but doesn't. Adding the fire here is
-                // silicon-accurate in isolation, but interacts with the
-                // cold-ISR cycle-model residual (HLD §9 Future Work, main
-                // instruction costs over-count by ~3 cycles) to split the
-                // ISR oracle's unified +3 residual into +3/-3, reducing
-                // signal clarity. Deferred until the cold-ISR residual
-                // lands.
-                break;
-            }
-            // Underflow with full reload in this advance: consume `cvr`
-            // cycles to reach 0 (firing on the transition) plus 1 reload
-            // cycle (no fire). `cvr + 1` consumed, cvr restored from RVR.
-            rem -= self.syst_cvr + 1;
-            self.syst_cvr = self.syst_rvr & SYST_24BIT_MASK;
-            self.syst_csr |= SYST_CSR_COUNTFLAG;
-            if self.syst_csr & SYST_CSR_TICKINT != 0 {
-                self.pend_systick();
-            }
-            // When RVR=0 we fire the single underflow for this advance but do
-            // NOT latch a stopped state. Firmware that leaves RVR=0 with
-            // ENABLE=1 will see one COUNTFLAG+PENDSTSET per quantum. Real
-            // Armv8-M §B11.2.1 stops the counter; follow-up if firmware relies
-            // on that. The `break` is required here to prevent an infinite
-            // loop within this call when `rem > 0` and CVR has just reloaded
-            // to 0.
-            if (self.syst_rvr & SYST_24BIT_MASK) == 0 {
-                break;
+            let ticks = rem.min(self.syst_cvr);
+            self.syst_cvr -= ticks;
+            rem -= ticks;
+            if self.syst_cvr == 0 {
+                self.syst_csr |= SYST_CSR_COUNTFLAG;
+                if self.syst_csr & SYST_CSR_TICKINT != 0 {
+                    self.pend_systick();
+                }
             }
         }
     }

@@ -11443,34 +11443,32 @@ mod stage1_execute_coverage {
 
     // ---- CPS / PRIMASK / FAULTMASK ----
 
-    // line 662: CPS affect_i branch (bit 0 set). CPSIE I (im=0, affect I).
+    // CPS T1: bit 1 selects I (PRIMASK), bit 0 F (FAULTMASK); the opcodes are LLVM's for
+    // `cpsie i`, `cpsid i`, `cpsie f` and `cpsid f`.
     #[test]
     fn cpsie_i_clears_primask() {
         let mut c = CortexM33::for_test(0);
         c.regs.primask = 1;
-        // CPSIE I: bit 4 = 0 (enable → im=0), bit 0 = 1.
-        // Base 0xB660 | 0x01 = 0xB661
-        c.execute_one(0xB661);
+        c.regs.faultmask = 1;
+        c.execute_one(0xB662);
         assert_eq!(c.regs.primask, 0, "CPSIE clears PRIMASK");
+        assert_eq!(c.regs.faultmask, 1, "and leaves FAULTMASK");
     }
 
     #[test]
     fn cpsid_i_sets_primask() {
         let mut c = CortexM33::for_test(0);
         c.regs.primask = 0;
-        // CPSID I: bit 4 = 1 (im=1), bit 0 = 1.
-        // Base 0xB660 | 0x10 | 0x01 = 0xB671
-        c.execute_one(0xB671);
+        c.execute_one(0xB672);
         assert_eq!(c.regs.primask, 1);
+        assert_eq!(c.regs.faultmask, 0);
     }
 
-    // line 665: CPS affect_f branch (bit 1 set). CPSIE F / CPSID F.
     #[test]
     fn cpsie_f_clears_faultmask() {
         let mut c = CortexM33::for_test(0);
         c.regs.faultmask = 1;
-        // CPSIE F: bit 4 = 0, bit 1 = 1. 0xB660 | 0x02 = 0xB662
-        c.execute_one(0xB662);
+        c.execute_one(0xB661);
         assert_eq!(c.regs.faultmask, 0);
     }
 
@@ -11478,9 +11476,9 @@ mod stage1_execute_coverage {
     fn cpsid_f_sets_faultmask() {
         let mut c = CortexM33::for_test(0);
         c.regs.faultmask = 0;
-        // CPSID F: bit 4 = 1, bit 1 = 1. 0xB660 | 0x10 | 0x02 = 0xB672
-        c.execute_one(0xB672);
+        c.execute_one(0xB671);
         assert_eq!(c.regs.faultmask, 1);
+        assert_eq!(c.regs.primask, 0);
     }
 
     // CPS with neither bit set — hits both `if` false arms.
@@ -22472,22 +22470,34 @@ mod stage8_workerbus_smoke {
         assert_eq!(c.regs.pc(), 0x2000_3324);
     }
 
+    /// `cpsid i`, then `msr primask, r0` with the value from before it: how cortex-m's
+    /// `interrupt::free` ends. Interrupts can be taken again.
+    #[test]
+    fn msr_primask_undoes_cpsid_i() {
+        let (mut c, mut bus) = core_and_worker_bus();
+        let open = c.execution_priority();
+        narrow_at(&mut bus, 0x2000_3420, 0xB672);
+        wide_at(&mut bus, 0x2000_3422, 0xF380, 0x8810);
+        c.regs.set_pc(0x2000_3420);
+        c.step_no_atomics(&mut bus);
+        // PRIMASK's: a HardFault, at -1, still preempts.
+        assert_eq!(c.execution_priority(), 0);
+        c.regs.r[0] = 0;
+        c.step_no_atomics(&mut bus);
+        assert_eq!(c.execution_priority(), open);
+    }
+
     #[test]
     fn wide_misc_cpsie_cpsid() {
-        // Note: the emulator's CPS dispatch treats bit 0 of the opcode as
-        // the "I" (PRIMASK) select (see `execute.rs:660`). The ARMv7-M
-        // architectural encoding uses bit 1 for I; we follow the emulator
-        // convention here so the test exercises the dispatch path.
         let (mut c, mut bus) = core_and_worker_bus();
-        // CPSID with bit 0 set (emulator's "I" bit) and im=1:
-        // 0xB671 = 1011_0110_0111_0001
-        narrow_at(&mut bus, 0x2000_3400, 0xB671);
+        // CPSID I.
+        narrow_at(&mut bus, 0x2000_3400, 0xB672);
         c.regs.set_pc(0x2000_3400);
         c.step_no_atomics(&mut bus);
         assert_eq!(c.regs.primask, 1);
 
-        // CPSIE: im=0, bit 0 set → clear PRIMASK. 0xB661.
-        narrow_at(&mut bus, 0x2000_3410, 0xB661);
+        // CPSIE I.
+        narrow_at(&mut bus, 0x2000_3410, 0xB662);
         c.regs.set_pc(0x2000_3410);
         c.step_no_atomics(&mut bus);
         assert_eq!(c.regs.primask, 0);
